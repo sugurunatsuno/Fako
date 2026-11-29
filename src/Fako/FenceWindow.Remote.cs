@@ -95,6 +95,7 @@ public partial class FenceWindow
 
     private async void ReloadRemote(bool quiet = false)
     {
+        if (!IsRemote) return; // 接続しないページに切り替わった後に呼ばれることがある
         ApplyRemoteUi();
         var cfg = Config.Remote!;
         // SSH エージェント認証で未接続のときは、60 秒の定期更新で勝手に再接続しない
@@ -205,7 +206,8 @@ public partial class FenceWindow
         finally
         {
             SetRemoteStatus(_remoteIdleStatus);
-            if (reload) ReloadRemote(quiet: true);
+            // 表示が別のページ（ローカルなど）に移っている間は読み直さない。
+            if (reload && IsRemote) ReloadRemote(quiet: true);
         }
     }
 
@@ -241,36 +243,41 @@ public partial class FenceWindow
     /// <summary>一時フォルダーにダウンロードして関連付けのアプリで開き、保存されたら書き戻す。</summary>
     private async Task EditRemoteFile(RemoteEntry entry)
     {
-        var dir = Path.Combine(TempRoot, Config.Id, StableHash(Config.Remote!.HostKeyId + "|" + RemoteSession.Parent(entry.FullName)));
+        // 編集元（接続・ページ・表示名）は最初の await より前に固定する。
+        // ダウンロード中にタブを切り替えても、書き戻し先が別サーバーにならないようにする。
+        var session = Session;
+        var pageId = Config.Id;
+        var display = Config.Remote!.Display;
+        var dir = Path.Combine(TempRoot, pageId, StableHash(Config.Remote!.HostKeyId + "|" + RemoteSession.Parent(entry.FullName)));
         Directory.CreateDirectory(dir);
         var local = Path.Combine(dir, RemoteSession.SafeName(entry.Name));
 
         await RunRemote("ダウンロード", async () =>
         {
             StopEditWatch(local); // 自分のダウンロードで「保存された」と誤認しないよう、いったん止める
-            await Session.DownloadToAsync(entry, local, RemoteProgress());
+            await session.DownloadToAsync(entry, local, RemoteProgress());
             ShellActions.Open(local);
-            StartEditWatch(local, entry.FullName);
+            StartEditWatch(local, entry.FullName, session, pageId, display);
         }, reload: false);
     }
 
-    private void StartEditWatch(string local, string remote)
+    private void StartEditWatch(string local, string remote, RemoteSession session, string pageId, string display)
     {
         var watcher = new FileSystemWatcher(Path.GetDirectoryName(local)!, Path.GetFileName(local))
         {
             NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.FileName,
         };
         var debounce = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
-        var session = new EditSession
+        var edit = new EditSession
         {
             LocalPath = local,
             RemotePath = remote,
             Watcher = watcher,
             Debounce = debounce,
             LastSynced = File.GetLastWriteTimeUtc(local),
-            Session = Session,
-            PageId = Config.Id,
-            Display = Config.Remote!.Display,
+            Session = session,
+            PageId = pageId,
+            Display = display,
         };
         // エディターは「一時ファイルに書いて置き換える」こともあるので、作成・名前変更も拾う
         FileSystemEventHandler changed = (_, _) => Dispatcher.BeginInvoke(() => { debounce.Stop(); debounce.Start(); });
@@ -280,10 +287,10 @@ public partial class FenceWindow
         debounce.Tick += async (_, _) =>
         {
             debounce.Stop();
-            await UploadEditedFile(session);
+            await UploadEditedFile(edit);
         };
         watcher.EnableRaisingEvents = true;
-        _edits[local] = session;
+        _edits[local] = edit;
     }
 
     private void StopEditWatch(string local)
