@@ -100,7 +100,8 @@ public partial class FenceWindow
             _iconLoad = new IconLoadState
             {
                 Items = ordered,
-                Fetched = new bool[ordered.Count],
+                // 内容が同じで残した項目のアイコンは取り直さない。
+                Fetched = ordered.Select(i => i.Icon is not null).ToArray(),
                 IconPx = iconPx,
                 PageId = pageId,
                 Cts = new CancellationTokenSource(),
