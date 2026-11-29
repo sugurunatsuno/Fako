@@ -237,7 +237,7 @@ public partial class App : Application
         }
         _hook?.Dispose();
         _foreground?.Dispose();
-        foreach (var w in _desktopWatchers) w.Dispose();
+        DisposeDesktopWatchers();
         _tray?.Dispose();
         // Fako が隠した Windows 標準のデスクトップアイコンは、終了時に戻す（デスクトップが空に見えないように）
         if (_iconsHiddenByFako)
@@ -573,6 +573,7 @@ public partial class App : Application
         ApplyDoubleClickHook();
         ApplyIconMode();
         foreach (var w in _windows) w.RefreshPrivacy();
+        SetupDesktopWatchers();
         RunRules(force: false);
         SaveSoon();
     }
@@ -692,7 +693,9 @@ public partial class App : Application
             _undo.Clear();
             _groupSelection.Clear();
 
+            DisposeDesktopWatchers();
             Config = incoming;
+            SetupDesktopWatchers();
             if (Config.Fences.Count == 0)
             {
                 var wa = SystemParameters.WorkArea;
@@ -728,7 +731,7 @@ public partial class App : Application
     // ------------------------------------------------------------------
 
     private readonly List<FileSystemWatcher> _desktopWatchers = new();
-    private DispatcherTimer? _rulesTimer;
+    private FileChangeBatch? _desktopChanges;
 
     /// <summary>手でフェンスから外した項目を記録し、ルールで戻さないようにする。</summary>
     public void ExcludeFromRules(IEnumerable<string> paths)
@@ -766,39 +769,48 @@ public partial class App : Application
     /// <summary>デスクトップに項目が増えたら、少し待ってからルールを当てる。</summary>
     private void SetupDesktopWatchers()
     {
-        _rulesTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1.5) };
-        _rulesTimer.Tick += (_, _) => { _rulesTimer.Stop(); RunRules(force: false); };
+        if (!Config.AutoSortEnabled || Config.Rules.Count == 0)
+        {
+            DisposeDesktopWatchers();
+            return;
+        }
+        if (_desktopChanges != null) return;
+        var batch = _desktopChanges = new FileChangeBatch(TimeSpan.FromSeconds(1.5),
+            action => Dispatcher.BeginInvoke(DispatcherPriority.Background, action),
+            _ => RunRules(force: false));
 
         foreach (var dir in new[] { FolderListing.UserDesktop, FolderListing.CommonDesktop }.Distinct(StringComparer.OrdinalIgnoreCase))
         {
             if (!Directory.Exists(dir)) continue;
+            FileSystemWatcher? w = null;
             try
             {
-                var w = new FileSystemWatcher(dir)
+                w = new FileSystemWatcher(dir)
                 {
                     NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName,
                     IncludeSubdirectories = false,
                 };
-                w.Created += OnDesktopChanged;
-                w.Renamed += OnDesktopChanged;
+                w.Created += (_, _) => batch.Signal();
+                w.Renamed += (_, _) => batch.Signal();
+                w.Error += (_, _) => batch.Signal(); // RunRules はデスクトップ全体を再照合する
                 w.EnableRaisingEvents = true;
                 _desktopWatchers.Add(w);
+                w = null;
             }
             catch (Exception ex)
             {
                 Log.Error($"デスクトップを監視できません: {dir}", ex);
             }
+            finally { w?.Dispose(); }
         }
     }
 
-    private void OnDesktopChanged(object sender, FileSystemEventArgs e)
+    private void DisposeDesktopWatchers()
     {
-        Dispatcher.BeginInvoke(() =>
-        {
-            if (!Config.AutoSortEnabled || Config.Rules.Count == 0) return;
-            _rulesTimer?.Stop();
-            _rulesTimer?.Start();
-        });
+        _desktopChanges?.Dispose();
+        _desktopChanges = null;
+        foreach (var watcher in _desktopWatchers) watcher.Dispose();
+        _desktopWatchers.Clear();
     }
 
     /// <summary>SSH フェンスを追加する（接続先を入力してもらう）。</summary>

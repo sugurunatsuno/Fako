@@ -99,9 +99,7 @@ public partial class FenceWindow : Window
     private readonly ICollectionView _view;
     private string _searchText = "";
     private readonly DispatcherTimer _collapseTimer;
-    private readonly DispatcherTimer _refreshTimer;
     private readonly DispatcherTimer _afterShellCommandTimer;
-    private readonly List<FileSystemWatcher> _watchers = new();
     private bool _hoverExpanded;
     private bool _menuOpen;
     private Point _dragStart;
@@ -149,9 +147,6 @@ public partial class FenceWindow : Window
             _hoverExpanded = false;
             ApplyRollup();
         };
-
-        _refreshTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(300) };
-        _refreshTimer.Tick += (_, _) => { _refreshTimer.Stop(); Reload(); };
 
         _afterShellCommandTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1500) };
         _afterShellCommandTimer.Tick += (_, _) =>
@@ -949,60 +944,6 @@ public partial class FenceWindow : Window
         FenceMode.Apps => FolderListing.StartMenuProgramRoots(),
         _ => Array.Empty<string>(),
     };
-
-    private void SetupWatchers()
-    {
-        DisposeWatchers();
-        foreach (var dir in WatchedDirectories().Distinct(PathComparer))
-        {
-            if (!Directory.Exists(dir)) continue;
-            try
-            {
-                var w = new FileSystemWatcher(dir)
-                {
-                    NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.Attributes
-                                   | NotifyFilters.LastWrite | NotifyFilters.Size,
-                    IncludeSubdirectories = Config.Mode == FenceMode.Apps,
-                };
-                w.Created += OnFileSystemChanged;
-                w.Deleted += OnFileSystemChanged;
-                w.Renamed += OnFileSystemChanged;
-                w.Changed += OnFileSystemChanged;
-                w.EnableRaisingEvents = true;
-                _watchers.Add(w);
-            }
-            catch (Exception)
-            {
-                // 監視できなくても表示はできる（手動で更新）
-            }
-        }
-    }
-
-    private void OnFileSystemChanged(object sender, FileSystemEventArgs e)
-    {
-        var changedPaths = e is RenamedEventArgs r ? new[] { r.OldFullPath, r.FullPath } : new[] { e.FullPath };
-
-        Dispatcher.BeginInvoke(() =>
-        {
-            if (IsApps)
-            {
-                ShellApps.InvalidateCache();
-                ShellIcons.InvalidateApps();
-            }
-            else
-            {
-                ShellIcons.Invalidate(changedPaths);
-            }
-            _refreshTimer.Stop();
-            _refreshTimer.Start();
-        });
-    }
-
-    private void DisposeWatchers()
-    {
-        foreach (var w in _watchers) w.Dispose();
-        _watchers.Clear();
-    }
 
     /// <summary>他のフェンスへ移されたアイテムをこのフェンスから外す。</summary>
     public void RemovePaths(IEnumerable<string> paths)
