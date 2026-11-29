@@ -84,4 +84,21 @@ public sealed class RemoteDragStagingTests : IDisposable
         stream.Stat(out var stat, 0);
         return stat.cbSize;
     }
+
+    [Fact]
+    public void Stat_and_Seek_work_after_the_stream_was_read_to_the_end()
+    {
+        var path = Write("d.txt", "abcdef");
+        var stream = new RemoteDownloadStream(() => Task.FromResult(path), 6, "d.txt");
+        var buffer = new byte[6];
+        stream.Read(buffer, 6, IntPtr.Zero);
+
+        stream.Stat(out var stat, 0);
+        Assert.Equal(6, stat.cbSize);
+
+        stream.Seek(0, 0, IntPtr.Zero);
+        var again = new byte[3];
+        stream.Read(again, 3, IntPtr.Zero);
+        Assert.Equal("abc", Encoding.UTF8.GetString(again));
+    }
 }

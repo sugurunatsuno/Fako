@@ -226,30 +226,35 @@ public partial class FenceWindow
     {
         if (!_remoteEntries.TryGetValue(item.Path, out var entry)) return;
         if (entry.IsDirectory) { NavigateRemote(entry.FullName); return; }
+        // リンク先の問い合わせで待つ間にタブが変わり得るので、編集元はここで固定する。
+        var session = Session;
+        var pageId = Config.Id;
+        var display = Config.Remote!.Display;
+        var hostKeyId = Config.Remote!.HostKeyId;
         if (entry.IsSymlink)
         {
             // リンク先がフォルダーなら中へ
             try
             {
-                if (await Session.IsDirectoryAsync(entry.FullName)) { NavigateRemote(entry.FullName); return; }
+                if (await session.IsDirectoryAsync(entry.FullName))
+                {
+                    if (Config.Id == pageId) NavigateRemote(entry.FullName);
+                    return;
+                }
             }
             catch (Exception ex)
             {
                 Log.Error("SSH: リンク先を調べられません", ex);
             }
         }
-        await EditRemoteFile(entry);
+        await EditRemoteFile(entry, session, pageId, display, hostKeyId);
     }
 
     /// <summary>一時フォルダーにダウンロードして関連付けのアプリで開き、保存されたら書き戻す。</summary>
-    private async Task EditRemoteFile(RemoteEntry entry)
+    private async Task EditRemoteFile(RemoteEntry entry, RemoteSession session, string pageId, string display, string hostKeyId)
     {
-        // 編集元（接続・ページ・表示名）は最初の await より前に固定する。
-        // ダウンロード中にタブを切り替えても、書き戻し先が別サーバーにならないようにする。
-        var session = Session;
-        var pageId = Config.Id;
-        var display = Config.Remote!.Display;
-        var dir = Path.Combine(TempRoot, pageId, StableHash(Config.Remote!.HostKeyId + "|" + RemoteSession.Parent(entry.FullName)));
+        // 編集元（接続・ページ・表示名）は呼び出し側で固定済み。ここではダウンロード先だけを決める。
+        var dir = Path.Combine(TempRoot, pageId, StableHash(hostKeyId + "|" + RemoteSession.Parent(entry.FullName)));
         Directory.CreateDirectory(dir);
         var local = Path.Combine(dir, RemoteSession.SafeName(entry.Name));
 
@@ -547,7 +552,7 @@ public partial class FenceWindow
                 SetRemoteStatus($"ダウンロード中: {e.Name}");
                 try
                 {
-                    await Task.Run(() => session.DownloadToAsync(e, local));
+                    await Task.Run(() => session.DownloadToAsync(e, local)).ConfigureAwait(false);
                     return local;
                 }
                 catch (Exception ex)
@@ -570,7 +575,7 @@ public partial class FenceWindow
             SetRemoteStatus($"ダウンロード中: {e.Name}");
             try
             {
-                session.DownloadToAsync(e, local).GetAwaiter().GetResult();
+                DispatcherWait.Wait(Task.Run(() => session.DownloadToAsync(e, local)), pump: true);
             }
             catch (Exception ex)
             {
