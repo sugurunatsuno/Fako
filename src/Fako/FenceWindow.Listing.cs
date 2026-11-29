@@ -1,5 +1,6 @@
 using System.IO;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Threading;
 using Fako.Controls;
@@ -244,32 +245,31 @@ public partial class FenceWindow
     private bool IsIconStale(IconLoadState state) =>
         _listingClosed || !ReferenceEquals(_iconLoad, state) || Config.Id != state.PageId || state.Cts.IsCancellationRequested;
 
-    /// <summary>表示中の範囲と、そこから 1 画面ほど先の未取得分を返す。</summary>
-    private int[] NextIconBatch(IconLoadState state)
+    /// <summary>画面に実体化されている項目のうち、まだアイコンを読んでいないものを返す。</summary>
+    private int[] NextIconBatch(IconLoadState state) =>
+        IconBatchPlanner.Next(state.Items.Count, VisibleCollectionIndices(), state.Fetched, IconBatchSize);
+
+    /// <summary>
+    /// 実際にコンテナーが作られている項目を、一覧（コレクション）のインデックスで返す。
+    /// 絞り込み中や Details 表示でも、ビューの並びと一覧の並びを取り違えない。
+    /// </summary>
+    private List<int> VisibleCollectionIndices()
     {
-        var result = new List<int>(IconBatchSize);
-        int count = state.Fetched.Length;
-        if (count == 0) return [];
-        int first, last;
-        if (FindItemsPanel() is { FirstRealizedIndex: >= 0 } panel)
+        var result = new List<int>();
+        if (Descendant<VirtualizingPanel>(ItemsList) is not { } host) return result;
+        int count = VisualTreeHelper.GetChildrenCount(host);
+        for (int i = 0; i < count; i++)
         {
-            first = Math.Max(0, panel.FirstRealizedIndex);
-            last = Math.Min(count - 1, panel.LastRealizedIndex + IconBatchSize * 2);
+            if (VisualTreeHelper.GetChild(host, i) is not ListBoxItem { DataContext: FenceItem item }) continue;
+            int index = _items.IndexOf(item);
+            if (index >= 0) result.Add(index);
         }
-        else
-        {
-            first = 0;
-            last = Math.Min(count - 1, IconBatchSize - 1);
-        }
-        for (int i = first; i <= last && result.Count < IconBatchSize; i++)
-            if (!state.Fetched[i]) result.Add(i);
-        return result.ToArray();
+        return result;
     }
 
     /// <summary>スクロールなどで一覧のレイアウトが変わったら、見えている分のサムネイルを読む。</summary>
     private void OnListingLayoutUpdated(object? sender, EventArgs e)
     {
-        FindItemsPanel();
         if (_iconLoad is { Busy: false }) QueueVisibleIcons();
     }
 
