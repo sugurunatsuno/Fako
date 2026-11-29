@@ -75,7 +75,8 @@ public partial class App : Application
         }
         try { AutoStart.Migrate(); AutoStart.RefreshPath(); }
         catch (Exception ex) { Log.Error("自動起動の更新に失敗", ex); }
-        Config = Store.Load();
+        Config = LoadConfigWithRetry();
+        if (_startupAborted) return;
 
         // v0.3 までの「属性で隠す」方式で隠したファイルを元に戻す（未整理フェンスの一覧より先に）
         if (DesktopIconHider.RestoreAll(Config) > 0) SaveNow();
@@ -247,11 +248,53 @@ public partial class App : Application
         }
         if (_mutex != null)
         {
-            SaveNow();
+            if (!Store.SaveBlocked) SaveNow();
             _mutex.ReleaseMutex();
             _mutex.Dispose();
         }
         base.OnExit(e);
+    }
+
+    private bool _startupAborted;
+
+    /// <summary>
+    /// 設定を読む。一時的に読めないだけ（ロック・アクセス拒否）なら、初期設定で上書きせず再試行を促す。
+    /// 壊れている場合は退避してから初期設定で始めるので、その退避先を知らせる。
+    /// </summary>
+    private AppConfig LoadConfigWithRetry()
+    {
+        while (true)
+        {
+            try
+            {
+                var config = Store.Load();
+                if (Store.RecoveryBackupPath is { } backup)
+                {
+                    Log.Error("設定が壊れていたため初期設定で起動します", new InvalidDataException($"退避先: {backup}"));
+                    MessageBox.Show(
+                        $"設定ファイルが壊れていたため、初期設定で起動します。\n\n" +
+                        $"元の設定は次の場所に退避しました:\n{backup}\n\n" +
+                        "必要な設定は、このファイルから手で戻せます。",
+                        "Fako — 設定", MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
+                return config;
+            }
+            catch (IOException ex)
+            {
+                // 読めなかった設定は保存で上書きしない（Store 側で保存を止めている）。
+                Log.Error("設定を読み込めません", ex);
+                var answer = MessageBox.Show(
+                    $"設定を読み込めませんでした。\n\n{ex.Message}\n\n" +
+                    "再試行しますか？\n［いいえ］を選ぶと、設定を保存せずに終了します。",
+                    "Fako — 設定", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.Yes);
+                if (answer != MessageBoxResult.Yes)
+                {
+                    _startupAborted = true;
+                    Shutdown();
+                    return new AppConfig();
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------------

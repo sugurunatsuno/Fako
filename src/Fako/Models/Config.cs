@@ -455,37 +455,66 @@ public sealed class ConfigStore
         }
     }
 
+    private bool _createOnly;
+    public bool SaveBlocked { get; private set; }
+    public string? RecoveryBackupPath { get; private set; }
+
     public AppConfig Load()
     {
+        // 再試行が成功するまで、起動時だけでなくタイマー・終了時の保存も許さない。
+        SaveBlocked = true;
+        RecoveryBackupPath = null;
         if (!_skipLegacyMigration) MigrateLegacy();
-        if (!File.Exists(FilePath))
-        {
-            var fresh = new AppConfig();
-            fresh.Migrate();
-            return fresh;
-        }
+        string? json;
         try
         {
-            var json = File.ReadAllText(FilePath);
-            var config = JsonSerializer.Deserialize<AppConfig>(json, Options) ?? new AppConfig();
-            config.Migrate();
-            return config;
+            json = File.ReadAllText(FilePath);
         }
-        catch (Exception)
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
         {
-            // 壊れていたら退避して新規に始める（黙って上書きしない）
-            var bad = Path.Combine(_directory, $"config.bad-{DateTime.Now:yyyyMMdd-HHmmss}.json");
-            try { File.Copy(FilePath, bad, overwrite: true); } catch { }
-            return new AppConfig();
+            json = null; // 初回起動。File.Exists ではアクセス拒否まで未作成と判定してしまう。
         }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new IOException($"設定を読み込めません。ファイルの使用状況とアクセス権を確認してください。\n{FilePath}\n{ex.Message}", ex);
+        }
+
+        AppConfig config = new();
+        if (json != null)
+        {
+            try
+            {
+                config = JsonSerializer.Deserialize<AppConfig>(json, Options) ?? throw new JsonException();
+            }
+            catch (JsonException)
+            {
+                var bad = Path.Combine(_directory, $"config.bad-{DateTime.Now:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}.json");
+                try
+                {
+                    File.Move(FilePath, bad); // 同じディレクトリで退避。既存の退避ファイルは上書きしない。
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    throw new IOException($"破損した設定を退避できません。元の設定は上書きしません。\n{FilePath}\n{ex.Message}", ex);
+                }
+                RecoveryBackupPath = bad;
+            }
+        }
+        config.Migrate();
+        _createOnly = json is null || RecoveryBackupPath != null;
+        SaveBlocked = false;
+        return config;
     }
 
     public void Save(AppConfig config)
     {
+        if (SaveBlocked) throw new InvalidOperationException("設定の読み込みが完了するまで保存できません。");
         System.IO.Directory.CreateDirectory(_directory);
         var tmp = FilePath + ".tmp";
         File.WriteAllText(tmp, JsonSerializer.Serialize(config, Options));
-        File.Move(tmp, FilePath, overwrite: true);
+        // 初回保存までに元の設定が現れた場合も、それを初期設定で置き換えない。
+        File.Move(tmp, FilePath, overwrite: !_createOnly);
+        _createOnly = false;
     }
 }
 
