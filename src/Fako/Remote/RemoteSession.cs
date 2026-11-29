@@ -342,38 +342,36 @@ public sealed class RemoteSession : IDisposable
             var saved = new List<string>();
             foreach (var e in entries)
             {
-                var target = UniquePath(Path.Combine(localDir, SafeName(e.Name)));
-                if (e.IsDirectory) DownloadDirectory(c, e.FullName, target, progress);
-                else DownloadFile(c, e.FullName, target, e.Length, progress);
-                saved.Add(target);
+                var target = Path.Combine(localDir, SafeName(e.Name));
+                saved.Add(e.IsDirectory
+                    ? DownloadDirectory(c, e.FullName, target, progress)
+                    : DownloadFile(c, e.FullName, target, e.Length, progress));
             }
             return saved;
         });
 
     /// <summary>1 ファイルを指定のローカルパスへ（上書き。編集用）。</summary>
     public Task DownloadToAsync(RemoteEntry entry, string localPath, IProgress<string>? progress = null) =>
-        Run(c => DownloadFile(c, entry.FullName, localPath, entry.Length, progress));
+        Run(c => DownloadFile(c, entry.FullName, localPath, entry.Length, progress, overwrite: true));
 
-    private static void DownloadFile(SftpClient c, string remote, string local, long total, IProgress<string>? progress)
+    private static string DownloadFile(SftpClient c, string remote, string local, long total, IProgress<string>? progress, bool overwrite = false)
     {
         var name = Path.GetFileName(local);
-        var tmp = local + ".fako-part";
-        using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write))
-            c.DownloadFile(remote, fs, done => progress?.Report(Percent("ダウンロード中", name, (long)done, total)));
-        File.Move(tmp, local, overwrite: true);
+        return DownloadPaths.SaveFile(local, stream => c.DownloadFile(remote, stream,
+            done => progress?.Report(Percent("ダウンロード中", name, (long)done, total))), overwrite);
     }
 
-    private static void DownloadDirectory(SftpClient c, string remote, string local, IProgress<string>? progress)
-    {
-        Directory.CreateDirectory(local);
-        foreach (var f in c.ListDirectory(remote))
+    private static string DownloadDirectory(SftpClient c, string remote, string local, IProgress<string>? progress) =>
+        DownloadPaths.SaveDirectory(local, staging =>
         {
-            if (f.Name is "." or "..") continue;
-            var target = Path.Combine(local, SafeName(f.Name));
-            if (f.IsDirectory) DownloadDirectory(c, f.FullName, target, progress);
-            else if (f.IsRegularFile) DownloadFile(c, f.FullName, target, f.Length, progress);
-        }
-    }
+            foreach (var f in c.ListDirectory(remote))
+            {
+                if (f.Name is "." or "..") continue;
+                var target = Path.Combine(staging, SafeName(f.Name));
+                if (f.IsDirectory) DownloadDirectory(c, f.FullName, target, progress);
+                else if (f.IsRegularFile) DownloadFile(c, f.FullName, target, f.Length, progress);
+            }
+        });
 
     private static string Percent(string verb, string name, long done, long total) =>
         total > 0 ? $"{verb}: {name}  {Math.Min(100, done * 100 / total)}%" : $"{verb}: {name}";
@@ -383,19 +381,6 @@ public sealed class RemoteSession : IDisposable
     {
         foreach (var ch in Path.GetInvalidFileNameChars()) name = name.Replace(ch, '_');
         return name.TrimEnd('.', ' ') is { Length: > 0 } n ? n : "_";
-    }
-
-    private static string UniquePath(string path)
-    {
-        if (!File.Exists(path) && !Directory.Exists(path)) return path;
-        var dir = Path.GetDirectoryName(path)!;
-        var stem = Path.GetFileNameWithoutExtension(path);
-        var ext = Path.GetExtension(path);
-        for (int i = 2; ; i++)
-        {
-            var p = Path.Combine(dir, $"{stem} ({i}){ext}");
-            if (!File.Exists(p) && !Directory.Exists(p)) return p;
-        }
     }
 
     public void Dispose()
