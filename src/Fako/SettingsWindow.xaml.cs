@@ -258,7 +258,7 @@ public partial class SettingsWindow : Window
     }
 
     /// <summary>選んでいるルールに、今のデスクトップのどの項目が当てはまるか。</summary>
-    private void UpdateMatches()
+    private async void UpdateMatches()
     {
         if (_selected == null) return;
         var rule = _selected.ToRule();
@@ -268,11 +268,23 @@ public partial class SettingsWindow : Window
             MatchList.Text = "";
             return;
         }
+        // デスクトップの列挙と一致判定は、入力のたびに走る。UI スレッドで待たない。
         var fenced = App.Current.AllShortcutPaths();
         var excluded = App.Current.Config.RuleExclusions.ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var matches = FolderListing.List(FolderListing.UserDesktop, FolderListing.CommonDesktop)
-            .Where(p => !fenced.Contains(p) && RuleEngine.Matches(rule, p))
-            .ToList();
+        List<string> matches;
+        try
+        {
+            matches = await Task.Run(() => FolderListing
+                .List(FolderListing.UserDesktop, FolderListing.CommonDesktop)
+                .Where(p => !fenced.Contains(p) && RuleEngine.Matches(rule, p))
+                .ToList());
+        }
+        catch (Exception ex)
+        {
+            Log.Error("ルールに当てはまる項目を調べられません", ex);
+            return;
+        }
+        if (!IsLoaded) return;
         int excludedCount = matches.Count(excluded.Contains);
         MatchTitle.Text = $"今デスクトップにある未整理の項目のうち、当てはまるもの: {matches.Count} 件"
                           + (excludedCount > 0 ? $"（うち {excludedCount} 件は手で外したため対象外）" : "");

@@ -1,6 +1,7 @@
 <Window x:Class="Fako.FenceWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:controls="clr-namespace:Fako.Controls"
         Title="Fako"
         Icon="Assets/fako.ico"
         WindowStyle="None" AllowsTransparency="True" Background="Transparent"
@@ -104,10 +105,10 @@
 
         <!-- ===== 並べ方 ===== -->
         <ItemsPanelTemplate x:Key="WrapPanelH">
-            <WrapPanel Orientation="Horizontal" />
+            <controls:VirtualizingWrapPanel Orientation="Horizontal" />
         </ItemsPanelTemplate>
         <ItemsPanelTemplate x:Key="WrapPanelV">
-            <WrapPanel Orientation="Vertical" />
+            <controls:VirtualizingWrapPanel Orientation="Vertical" />
         </ItemsPanelTemplate>
         <ItemsPanelTemplate x:Key="StackPanelV">
             <VirtualizingStackPanel Orientation="Vertical" />
@@ -138,7 +139,7 @@
                        Height="{Binding IconSize, RelativeSource={RelativeSource AncestorType=Window}}" />
                 <TextBlock Text="{Binding Name}" Style="{StaticResource NameText}" Margin="0,4,0,0"
                            TextAlignment="Center" TextWrapping="Wrap"
-                           MaxHeight="{Binding ItemNameMaxHeight, RelativeSource={RelativeSource AncestorType=Window}}" />
+                           Height="{Binding ItemNameMaxHeight, RelativeSource={RelativeSource AncestorType=Window}}" />
             </StackPanel>
         </DataTemplate>
 
@@ -303,6 +304,9 @@
                         <Grid>
                             <ListBox x:Name="ItemsList" Background="Transparent" BorderThickness="0" Padding="4"
                                      SelectionMode="Extended" Focusable="True"
+                                     ScrollViewer.CanContentScroll="True"
+                                     VirtualizingPanel.IsVirtualizing="True"
+                                     VirtualizingPanel.VirtualizationMode="Recycling"
                                      VirtualizingPanel.ScrollUnit="Pixel"
                                      ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                                      ScrollViewer.VerticalScrollBarVisibility="Auto"

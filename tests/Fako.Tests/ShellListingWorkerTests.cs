@@ -1,0 +1,66 @@
+using Fako.Interop;
+using Xunit;
+
+namespace Fako.Tests;
+
+public sealed class ShellListingWorkerTests
+{
+    [Fact]
+    public async Task Runs_work_on_a_separate_sta_thread()
+    {
+        var caller = Environment.CurrentManagedThreadId;
+
+        var (threadId, apartment) = await ShellListingWorker.InvokeAsync(
+            () => (Environment.CurrentManagedThreadId, Thread.CurrentThread.GetApartmentState()),
+            CancellationToken.None);
+
+        Assert.NotEqual(caller, threadId);
+        Assert.Equal(ApartmentState.STA, apartment);
+    }
+
+    [Fact]
+    public async Task Serializes_concurrent_work()
+    {
+        int running = 0, maxRunning = 0;
+        var jobs = Enumerable.Range(0, 6).Select(_ => ShellListingWorker.InvokeAsync(() =>
+        {
+            int now = Interlocked.Increment(ref running);
+            maxRunning = Math.Max(maxRunning, now);
+            Thread.Sleep(20);
+            Interlocked.Decrement(ref running);
+            return 0;
+        }, CancellationToken.None));
+
+        await Task.WhenAll(jobs);
+
+        Assert.Equal(1, maxRunning);
+    }
+
+    [Fact]
+    public async Task Does_not_run_work_that_was_already_cancelled()
+    {
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        bool ran = false;
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            ShellListingWorker.InvokeAsync(() => { ran = true; return 1; }, cts.Token));
+
+        Assert.False(ran);
+    }
+
+    [Fact]
+    public async Task Skips_work_cancelled_before_it_starts()
+    {
+        using var cts = new CancellationTokenSource();
+        bool ran = false;
+        // 先に 1 件を流してワーカーを塞ぎ、その間に次のジョブをキャンセルする。
+        var blocker = ShellListingWorker.InvokeAsync(() => { Thread.Sleep(100); return 0; }, CancellationToken.None);
+        var queued = ShellListingWorker.InvokeAsync(() => { ran = true; return 1; }, cts.Token);
+        cts.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => queued);
+        await blocker;
+        Assert.False(ran);
+    }
+}

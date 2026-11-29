@@ -44,23 +44,35 @@ public partial class FenceWindow
     {
         ApplyRemoteUi();
         ApplyAppsUi();
+        // シェルからの列挙とアイコン取得はワーカーで行う（初回のアプリ一覧で UI を止めない）。
+        _listingCts = new CancellationTokenSource();
+        _currentListing = LoadAppsListingAsync(Config.Id, Config.AppsHideNoise, EffectiveSortKey, Config.SortDescending);
+    }
 
-        var selected = ItemsList.SelectedItems.Cast<FenceItem>().Select(i => i.Path).ToHashSet(PathComparer);
-        var loaded = ShellIcons.CreateAppItems(Config.AppsHideNoise, _iconPx);
-        // AppsListing.Filter が既に DisplayName の自然順（昇順）で整列済み
-        IEnumerable<FenceItem> ordered = EffectiveSortKey == SortKey.Name && !Config.SortDescending
-            ? loaded
-            : Sort(loaded);
-        _items.Clear();
-        foreach (var item in ordered)
-            _items.Add(item);
-        foreach (var item in _items.Where(i => selected.Contains(i.Path)))
-            ItemsList.SelectedItems.Add(item);
-        if (_searchText.Length > 0 && ItemsList.SelectedItem is null)
-            ItemsList.SelectedItem = FirstVisibleItem();
-
-        EmptyHint.Text = DefaultEmptyHint();
-        UpdateEmptyHint();
+    private async Task LoadAppsListingAsync(string pageId, bool hideNoise, SortKey sortKey, bool descending)
+    {
+        var cts = _listingCts;
+        if (cts == null) return;
+        try
+        {
+            var iconPx = _iconPx;
+            var loaded = await ShellListingWorker.InvokeAsync(
+                () => ShellIcons.CreateAppItems(hideNoise, iconPx), cts.Token).ConfigureAwait(true);
+            if (IsStale(cts, pageId)) return;
+            // AppsListing.Filter が既に DisplayName の自然順（昇順）で整列済み
+            var ordered = sortKey == SortKey.Name && !descending ? loaded : Sort(loaded, sortKey, descending).ToList();
+            CommitListing(ordered, pageId);
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            Log.Error("アプリ一覧を読み込めません", ex);
+        }
+        finally
+        {
+            if (ReferenceEquals(_listingCts, cts)) _currentListing = null;
+            cts.Dispose();
+        }
     }
 
     // ------------------------------------------------------------------

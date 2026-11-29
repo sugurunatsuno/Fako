@@ -1,0 +1,278 @@
+using System.IO;
+using System.Windows;
+using System.Windows.Media;
+using Fako.Controls;
+using Fako.Interop;
+using Fako.Models;
+
+namespace Fako;
+
+/// <summary>
+/// 一覧の読み込み。列挙とシェルの問い合わせは UI スレッドから外し、
+/// できあがった内容だけを差分で反映する（大きなフォルダーでも操作が固まらない）。
+/// サムネイルは表示範囲から先に読み込む。
+/// </summary>
+public partial class FenceWindow
+{
+    private const int MetaChunkSize = 256;
+    private const int IconBatchSize = 64;
+
+    private CancellationTokenSource? _listingCts;
+    private Task? _currentListing;
+    private bool _listingClosed;
+    private bool _portalMissing;
+    private VirtualizingWrapPanel? _itemsPanel;
+    private IconLoadState? _iconLoad;
+
+    /// <summary>サムネイルを後から埋めるときの進行状況（一覧 1 回分）。</summary>
+    private sealed class IconLoadState
+    {
+        public required List<FenceItem> Items { get; init; }
+        public required bool[] Fetched { get; init; }
+        public required int IconPx { get; init; }
+        public required string PageId { get; init; }
+        public required CancellationTokenSource Cts { get; init; }
+        public bool Busy { get; set; }
+    }
+
+    private void CloseLocalListing()
+    {
+        _listingClosed = true;
+        CancelLocalListing();
+    }
+
+    /// <summary>実行中の読み込みを打ち切る（次の読み込み・ページ切り替え・終了時）。</summary>
+    private void CancelLocalListing()
+    {
+        var cts = _listingCts;
+        _listingCts = null;
+        _currentListing = null;
+        _iconLoad = null;
+        try { cts?.Cancel(); }
+        catch (ObjectDisposedException) { }
+    }
+
+    private async Task LoadLocalListingAsync()
+    {
+        var cts = _listingCts;
+        if (cts == null) return;
+        var ct = cts.Token;
+        try
+        {
+            // await をまたいで Config が変わり得るので、必要な値はここで固定する。
+            var mode = Config.Mode;
+            var portalPath = Config.PortalPath;
+            var recentHours = Config.RecentHours;
+            var pageId = Config.Id;
+            var sortKey = EffectiveSortKey;
+            var descending = Config.SortDescending;
+            var iconPx = _iconPx;
+            var manual = Config.Items.ToList();
+            var fenced = mode == FenceMode.Unsorted ? App.Current.AllShortcutPaths() : null;
+
+            var (paths, portalMissing) = await Task.Run(
+                () => EnumerateLocal(mode, portalPath, recentHours, manual, fenced), ct).ConfigureAwait(true);
+            if (IsStale(cts, pageId)) return;
+
+            _portalMissing = portalMissing;
+
+            var loaded = new List<FenceItem>(paths.Count);
+            for (int i = 0; i < paths.Count; i += MetaChunkSize)
+            {
+                var chunk = paths.GetRange(i, Math.Min(MetaChunkSize, paths.Count - i));
+                var batch = await ShellListingWorker.InvokeAsync(
+                    () => chunk.Select(p => ShellIcons.CreateItem(p, 0)).ToList(), ct).ConfigureAwait(true);
+                if (IsStale(cts, pageId)) return;
+                loaded.AddRange(batch);
+            }
+
+            var ordered = Sort(loaded, sortKey, descending).ToList();
+            CommitListing(ordered, pageId);
+            if (iconPx <= 0 || IsStale(cts, pageId)) return;
+
+            _iconLoad = new IconLoadState
+            {
+                Items = ordered,
+                Fetched = new bool[ordered.Count],
+                IconPx = iconPx,
+                PageId = pageId,
+                Cts = cts,
+            };
+            QueueVisibleIcons();
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            Log.Error("一覧を読み込めません", ex);
+        }
+        finally
+        {
+            if (ReferenceEquals(_listingCts, cts)) _currentListing = null;
+            cts.Dispose();
+        }
+    }
+
+    /// <summary>一覧の内容を作る（UI スレッド以外で動く）。</summary>
+    private static (List<string> Paths, bool PortalMissing) EnumerateLocal(
+        FenceMode mode, string? portalPath, int recentHours, List<string> manual, HashSet<string>? fenced)
+    {
+        switch (mode)
+        {
+            case FenceMode.Portal:
+                bool missing = string.IsNullOrEmpty(portalPath) || !Directory.Exists(portalPath);
+                return (FolderListing.List(portalPath).ToList(), missing);
+            case FenceMode.Unsorted:
+                return (UnsortedPaths(fenced ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase)).ToList(), false);
+            case FenceMode.Recent:
+                return (FolderListing.RecentFiles(recentHours, 100).ToList(), false);
+            default:
+                return (manual, false);
+        }
+    }
+
+    /// <summary>表示中のページのままか、読み込みが打ち切られていないか。</summary>
+    private bool IsStale(CancellationTokenSource cts, string pageId) =>
+        _listingClosed || cts.IsCancellationRequested || !ReferenceEquals(_listingCts, cts) || Config.Id != pageId;
+
+    private void CommitListing(IReadOnlyList<FenceItem> next, string pageId)
+    {
+        if (_listingClosed || Config.Id != pageId) return;
+        var selected = ItemsList.SelectedItems.Cast<FenceItem>().Select(i => i.Path).ToHashSet(PathComparer);
+
+        if (_items.Apply(next) > 0 && selected.Count > 0)
+        {
+            foreach (var item in _items.Where(i => selected.Contains(i.Path) && !ItemsList.SelectedItems.Contains(i)))
+                ItemsList.SelectedItems.Add(item);
+        }
+        if (_searchText.Length > 0 && ItemsList.SelectedItem is null)
+            ItemsList.SelectedItem = FirstVisibleItem();
+
+        EmptyHint.Text = DefaultEmptyHint();
+        UpdateEmptyHint();
+    }
+
+    /// <summary>
+    /// 表示中の範囲（と少し先）のサムネイルを、1 回に 1 バッチずつ読む。
+    /// 見えていない項目までまとめて画像を作らないので、大きなフォルダーでもメモリと時間を使いすぎない。
+    /// </summary>
+    private void QueueVisibleIcons()
+    {
+        var state = _iconLoad;
+        if (state == null || state.Busy) return;
+        var batch = NextIconBatch(state);
+        if (batch.Length == 0) return;
+        _ = FetchIconsAsync(state, batch);
+    }
+
+    private async Task FetchIconsAsync(IconLoadState state, int[] batch)
+    {
+        state.Busy = true;
+        try
+        {
+            var targets = batch.Select(i => state.Items[i]).ToArray();
+            ImageSource?[] icons;
+            try
+            {
+                icons = await ShellListingWorker.InvokeAsync(
+                    () => targets.Select(t => ShellIcons.CreateItem(t.Path, state.IconPx).Icon).ToArray(),
+                    state.Cts.Token).ConfigureAwait(true);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            if (IsStale(state.Cts, state.PageId) || !ReferenceEquals(_iconLoad, state)) return;
+
+            var selected = ItemsList.SelectedItems.Cast<FenceItem>().Select(i => i.Path).ToHashSet(PathComparer);
+            bool selectionTouched = false;
+            for (int k = 0; k < batch.Length; k++)
+            {
+                int index = batch[k];
+                state.Fetched[index] = true;
+                var previous = state.Items[index];
+                var item = new FenceItem(previous.Path, previous.Name, previous.Exists, previous.IsFolder,
+                    previous.TypeName, previous.Size, previous.Modified, icons[k]);
+                state.Items[index] = item;
+                if (index >= _items.Count) continue;
+                // その間に一覧が入れ替わっていたら、この位置には触らない。
+                if (!PathComparer.Equals(_items[index].Path, item.Path)) continue;
+                if (_items.Replace(index, item) && selected.Contains(item.Path)) selectionTouched = true;
+            }
+
+            // 差し替えで選択が外れた項目だけを選び直す（見た目のちらつきを最小にする）。
+            if (selectionTouched)
+            {
+                foreach (var item in _items.Where(i => selected.Contains(i.Path) && !ItemsList.SelectedItems.Contains(i)))
+                    ItemsList.SelectedItems.Add(item);
+                if (_searchText.Length > 0 && ItemsList.SelectedItem is null)
+                    ItemsList.SelectedItem = FirstVisibleItem();
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Error("サムネイルを読み込めません", ex);
+        }
+        finally
+        {
+            state.Busy = false;
+        }
+
+        // 表示範囲が広い・スクロールしたなどで、まだ足りない分を続けて読む。
+        if (ReferenceEquals(_iconLoad, state)) QueueVisibleIcons();
+    }
+
+    /// <summary>表示中の範囲と、そこから 1 画面ほど先の未取得分を返す。</summary>
+    private int[] NextIconBatch(IconLoadState state)
+    {
+        var result = new List<int>(IconBatchSize);
+        int count = state.Fetched.Length;
+        if (count == 0) return [];
+        int first, last;
+        if (FindItemsPanel() is { FirstRealizedIndex: >= 0 } panel)
+        {
+            first = Math.Max(0, panel.FirstRealizedIndex);
+            last = Math.Min(count - 1, panel.LastRealizedIndex + IconBatchSize * 2);
+        }
+        else
+        {
+            first = 0;
+            last = Math.Min(count - 1, IconBatchSize - 1);
+        }
+        for (int i = first; i <= last && result.Count < IconBatchSize; i++)
+            if (!state.Fetched[i]) result.Add(i);
+        return result.ToArray();
+    }
+
+    /// <summary>スクロールなどで一覧のレイアウトが変わったら、見えている分のサムネイルを読む。</summary>
+    private void OnListingLayoutUpdated(object? sender, EventArgs e)
+    {
+        FindItemsPanel();
+        if (_iconLoad is { Busy: false }) QueueVisibleIcons();
+    }
+
+    private VirtualizingWrapPanel? FindItemsPanel()
+    {
+        if (_itemsPanel is { IsVisible: true } panel && IsDescendant(ItemsList, panel)) return _itemsPanel;
+        _itemsPanel = Descendant<VirtualizingWrapPanel>(ItemsList);
+        return _itemsPanel;
+    }
+
+    private static bool IsDescendant(DependencyObject ancestor, DependencyObject child)
+    {
+        for (var d = child; d != null; d = VisualTreeHelper.GetParent(d))
+            if (ReferenceEquals(d, ancestor)) return true;
+        return false;
+    }
+
+    private static T? Descendant<T>(DependencyObject root) where T : DependencyObject
+    {
+        int count = VisualTreeHelper.GetChildrenCount(root);
+        for (int i = 0; i < count; i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is T match) return match;
+            if (Descendant<T>(child) is { } nested) return nested;
+        }
+        return null;
+    }
+}

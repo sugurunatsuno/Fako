@@ -172,6 +172,7 @@ public partial class FenceWindow
     private void LeavePage()
     {
         _listCts?.Cancel();
+        CancelLocalListing();
         _remoteDir = null;
         _remoteEntries.Clear();
         ItemsList.UnselectAll();

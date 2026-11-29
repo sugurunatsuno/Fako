@@ -95,7 +95,7 @@ public partial class FenceWindow : Window
     /// <summary>取得するアイコン画像のピクセル数（表示サイズ × 高 DPI の余裕）。</summary>
     private int _iconPx = 64;
 
-    private readonly ObservableCollection<FenceItem> _items = new();
+    private readonly ListingCollection _items = new();
     private readonly ICollectionView _view;
     private string _searchText = "";
     private readonly DispatcherTimer _collapseTimer;
@@ -188,11 +188,13 @@ public partial class FenceWindow : Window
         };
         Closed += (_, _) =>
         {
+            CloseLocalListing();
             CancelPendingHide();
             DisposeWatchers();
             DisposeRemote();
         };
 
+        ItemsList.LayoutUpdated += OnListingLayoutUpdated;
         InitializeDesktopBackground();
         ApplyAppearance();
         ApplyView();
@@ -263,10 +265,12 @@ public partial class FenceWindow : Window
 
     private IEnumerable<FenceItem> Sort(List<FenceItem> items)
     {
-        var key = EffectiveSortKey;
-        if (key == SortKey.Manual) return items;
+        return Sort(items, EffectiveSortKey, Config.SortDescending);
+    }
 
-        bool desc = Config.SortDescending;
+    private static IEnumerable<FenceItem> Sort(List<FenceItem> items, SortKey key, bool desc)
+    {
+        if (key == SortKey.Manual) return items;
         var logical = FolderListing.LogicalComparer.Instance;
         // エクスプローラーと同じく、フォルダーを先にまとめる（降順なら後ろ）
         // ごみ箱などのシェル項目は常に先頭（エクスプローラーのデスクトップと同じ）
@@ -734,6 +738,8 @@ public partial class FenceWindow : Window
 
     public void Reload()
     {
+        if (_listingClosed) return;
+        CancelLocalListing();
         _typeBuffer = "";
         if (IsRemote)
         {
@@ -749,29 +755,13 @@ public partial class FenceWindow : Window
         ApplyRemoteUi();
         ApplyAppsUi();
 
-        IEnumerable<string> paths = Config.Mode switch
-        {
-            FenceMode.Portal => FolderListing.List(Config.PortalPath),
-            FenceMode.Unsorted => UnsortedPaths(),
-            FenceMode.Recent => FolderListing.RecentFiles(Config.RecentHours, 100),
-            _ => Config.Items,
-        };
-
-        var selected = ItemsList.SelectedItems.Cast<FenceItem>().Select(i => i.Path).ToHashSet(PathComparer);
-        var loaded = paths.Select(p => ShellIcons.CreateItem(p, _iconPx)).ToList();
-        _items.Clear();
-        foreach (var item in Sort(loaded))
-            _items.Add(item);
-        foreach (var item in _items.Where(i => selected.Contains(i.Path)))
-            ItemsList.SelectedItems.Add(item);
-
-        EmptyHint.Text = DefaultEmptyHint();
-        UpdateEmptyHint();
+        _listingCts = new CancellationTokenSource();
+        _currentListing = LoadLocalListingAsync();
     }
 
     private string DefaultEmptyHint() => Config.Mode switch
     {
-        FenceMode.Portal when string.IsNullOrEmpty(Config.PortalPath) || !Directory.Exists(Config.PortalPath)
+        FenceMode.Portal when _portalMissing
             => "フォルダーが見つかりません\n右クリック →「種類」から選び直してください",
         FenceMode.Portal => "このフォルダーは空です",
         FenceMode.Unsorted => "デスクトップは片付いています ✨",
@@ -943,9 +933,8 @@ public partial class FenceWindow : Window
         if (ItemsList.SelectedItem is FenceItem item) ItemsList.ScrollIntoView(item);
     }
 
-    private static IEnumerable<string> UnsortedPaths()
+    private static IEnumerable<string> UnsortedPaths(HashSet<string> fenced)
     {
-        var fenced = App.Current.AllShortcutPaths();
         // ごみ箱・PC など（Windows の「デスクトップ アイコンの設定」で表示にしているもの）も含める
         return FolderListing.VisibleDesktopShellItems()
             .Concat(FolderListing.List(FolderListing.UserDesktop, FolderListing.CommonDesktop))
@@ -1301,7 +1290,14 @@ public partial class FenceWindow : Window
     private void UpdateMarqueeSelection(Rect rect)
     {
         var desired = new HashSet<FenceItem>();
-        for (int i = 0; i < ItemsList.Items.Count; i++)
+        // 実際に生成されている範囲だけを見る（大きな一覧でもマウス移動のたびに全件を触らない）。
+        int first = 0, last = ItemsList.Items.Count - 1;
+        if (FindItemsPanel() is { FirstRealizedIndex: >= 0 } panel)
+        {
+            first = Math.Max(0, panel.FirstRealizedIndex - 1);
+            last = Math.Min(last, panel.LastRealizedIndex + 1);
+        }
+        for (int i = first; i <= last; i++)
         {
             if (ItemsList.ItemContainerGenerator.ContainerFromIndex(i) is not ListBoxItem container
                 || !container.IsVisible
@@ -1929,8 +1925,11 @@ public partial class FenceWindow : Window
     }
 
     /// <summary>テスト用（FAKO_OPEN=shellmenu）: 先頭のアイテムの右クリックメニューを出す。</summary>
-    internal void DebugShowFirstItemMenu()
+    internal async void DebugShowFirstItemMenu()
     {
+        var listing = _currentListing;
+        if (listing is not null) await listing;
+        if (_listingClosed || listing != _currentListing) return;
         if (_items.Count == 0) return;
         ItemsList.SelectedItem = _items[0];
         ShowItemMenu(cursor: false);
