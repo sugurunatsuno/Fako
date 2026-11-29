@@ -78,32 +78,22 @@ public partial class App : Application
         Config = LoadConfigWithRetry();
         if (_startupAborted) return;
 
-        // v0.3 までの「属性で隠す」方式で隠したファイルを元に戻す（未整理フェンスの一覧より先に）
-        if (DesktopIconHider.RestoreAll(Config) > 0) SaveNow();
-
-        if (Config.Fences.Count == 0)
+        try
         {
-            var wa = SystemParameters.WorkArea;
-            Config.Fences.Add(new FenceConfig
-            {
-                Title = "はじめてのフェンス",
-                Left = wa.Left + 80,
-                Top = wa.Top + 80,
-            });
-            SaveNow();
+            StartFencesAndTray();
         }
-
-        // 未整理フェンスは他のフェンスの中身に依存するので最後に作る
-        foreach (var fc in Config.Fences.OrderBy(f => f.Mode == FenceMode.Unsorted ? 1 : 0))
-            ShowFence(fc);
-
-        try { _tray = new TrayIcon(this); }
-        catch (Exception ex) { Log.Error("トレイアイコンの作成に失敗", ex); }
-        SetupHotkeys();
-        ApplyDoubleClickHook();
-        ApplyIconMode();
-        SetupDesktopWatchers();
-        RunRules(force: false);
+        catch (Exception ex)
+        {
+            // 途中で失敗したまま「トレイも窓も無いプロセス」を残さない。
+            Log.Error("起動に失敗しました", ex);
+            MessageBox.Show($"Fako を起動できませんでした。\n{ex.Message}\n\n詳細: {Log.CurrentPath}",
+                "Fako", MessageBoxButton.OK, MessageBoxImage.Error);
+            _startupAborted = true;
+            Shutdown();
+            return;
+        }
+        TryShowPendingSaveNotice();
+        if (_startupAborted) return;
 
         // テスト用: FAKO_OPEN=settings[:タブ番号] / style で起動時に画面を開く（旧名 KAKOI_OPEN も可）
         var openRequest = Environment.GetEnvironmentVariable("FAKO_OPEN")
@@ -227,6 +217,37 @@ public partial class App : Application
             _windows[i].SetRaised(raised);
     }
 
+    /// <summary>フェンス・トレイ・フックの作成。ここで失敗したら起動を中止する。</summary>
+    private void StartFencesAndTray()
+    {
+        // v0.3 までの「属性で隠す」方式で隠したファイルを元に戻す（未整理フェンスの一覧より先に）
+        if (DesktopIconHider.RestoreAll(Config) > 0) SaveNow();
+
+        if (Config.Fences.Count == 0)
+        {
+            var wa = SystemParameters.WorkArea;
+            Config.Fences.Add(new FenceConfig
+            {
+                Title = "はじめてのフェンス",
+                Left = wa.Left + 80,
+                Top = wa.Top + 80,
+            });
+            SaveNow();
+        }
+
+        // 未整理フェンスは他のフェンスの中身に依存するので最後に作る
+        foreach (var fc in Config.Fences.OrderBy(f => f.Mode == FenceMode.Unsorted ? 1 : 0))
+            ShowFence(fc);
+
+        try { _tray = new TrayIcon(this); }
+        catch (Exception ex) { Log.Error("トレイアイコンの作成に失敗", ex); }
+        SetupHotkeys();
+        ApplyDoubleClickHook();
+        ApplyIconMode();
+        SetupDesktopWatchers();
+        RunRules(force: false);
+    }
+
     protected override void OnExit(ExitEventArgs e)
     {
         if (_hotkeySource != null)
@@ -239,18 +260,31 @@ public partial class App : Application
         _hook?.Dispose();
         _foreground?.Dispose();
         DisposeDesktopWatchers();
+        if (_mutex != null)
+        {
+            if (!Store.SaveBlocked)
+            {
+                try
+                {
+                    Store.Save(Config);
+                }
+                catch (Exception ex)
+                {
+                    // トレイはもう使えないので、終了時だけは必ずダイアログで知らせる。
+                    Log.Error("終了時に設定を保存できません", ex);
+                    MessageBox.Show($"設定を保存できませんでした。\n{ex.Message}\n\n詳細: {Log.CurrentPath}",
+                        "Fako — 設定", MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
+            }
+            _mutex.ReleaseMutex();
+            _mutex.Dispose();
+        }
         _tray?.Dispose();
         // Fako が隠した Windows 標準のデスクトップアイコンは、終了時に戻す（デスクトップが空に見えないように）
         if (_iconsHiddenByFako)
         {
             try { Desktop.SetIconsVisible(true); }
             catch (Exception ex) { Log.Error("デスクトップアイコンを戻せません", ex); }
-        }
-        if (_mutex != null)
-        {
-            if (!Store.SaveBlocked) SaveNow();
-            _mutex.ReleaseMutex();
-            _mutex.Dispose();
         }
         base.OnExit(e);
     }
@@ -279,7 +313,7 @@ public partial class App : Application
                 }
                 return config;
             }
-            catch (IOException ex)
+            catch (Exception ex)
             {
                 // 読めなかった設定は保存で上書きしない（Store 側で保存を止めている）。
                 Log.Error("設定を読み込めません", ex);
@@ -1054,21 +1088,73 @@ public partial class App : Application
     }
 
     private bool _saveFailedReported;
+    private bool _saveConflictAsked;
+    private string? _pendingSaveNotice;
+
+    /// <summary>トレイが無い間に起きた保存失敗を、トレイ作成後に 1 回だけ知らせる。</summary>
+    private void TryShowPendingSaveNotice()
+    {
+        if (_pendingSaveNotice is not { } notice) return;
+        _pendingSaveNotice = null;
+        if (_tray is null) return;
+        _tray.ShowBalloon("設定を保存できません", notice);
+        _saveFailedReported = true;
+    }
 
     private void SaveNow()
     {
         try
         {
             Store.Save(Config);
+            _saveFailedReported = false;
+            _pendingSaveNotice = null;
+        }
+        catch (ConfigConflictException ex)
+        {
+            HandleSaveConflict(ex);
         }
         catch (Exception ex)
         {
             Log.Error($"設定の保存に失敗: {Store.FilePath}", ex);
-            if (!_saveFailedReported)
+            var message = $"{ex.Message}\nログ: {Log.CurrentPath}";
+            if (_tray is null)
             {
-                _saveFailedReported = true;
-                _tray?.ShowBalloon("設定を保存できません", $"{ex.Message}\nログ: {Log.CurrentPath}");
+                // 起動直後はトレイがまだ無い。作られた時点で知らせる。
+                _pendingSaveNotice ??= message;
+                return;
             }
+            if (_saveFailedReported) return;
+            _tray.ShowBalloon("設定を保存できません", message);
+            _saveFailedReported = true;
+        }
+    }
+
+    /// <summary>初回保存までに別の設定が現れたとき、上書きするか利用者に決めてもらう。</summary>
+    private void HandleSaveConflict(ConfigConflictException ex)
+    {
+        Log.Error("設定の保存が衝突しました", ex);
+        if (_saveConflictAsked) return;
+        _saveConflictAsked = true;
+        var answer = MessageBox.Show(
+            $"別の設定ファイルが現れました。\n\n{Store.FilePath}\n\nこの設定で上書きしますか？\n" +
+            "［いいえ］を選ぶと、以後の自動保存を止めます（再起動すると読み直します）。",
+            "Fako — 設定", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
+        if (answer != MessageBoxResult.Yes)
+        {
+            Store.BlockSaves();
+            return;
+        }
+        try
+        {
+            Store.Save(Config, allowOverwrite: true);
+            _saveFailedReported = false;
+        }
+        catch (Exception saveError)
+        {
+            Log.Error("上書き保存に失敗", saveError);
+            Store.BlockSaves();
+            MessageBox.Show($"設定を保存できませんでした。\n{saveError.Message}\n\n詳細: {Log.CurrentPath}",
+                "Fako — 設定", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
     }
 

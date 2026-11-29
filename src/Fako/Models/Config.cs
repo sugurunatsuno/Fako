@@ -506,17 +506,41 @@ public sealed class ConfigStore
         return config;
     }
 
-    public void Save(AppConfig config)
+    public void Save(AppConfig config) => Save(config, allowOverwrite: false);
+
+    /// <summary>
+    /// 設定を保存する。<paramref name="allowOverwrite"/> が false のとき、
+    /// 初回保存までに現れた別の設定ファイルは置き換えない（<see cref="ConfigConflictException"/>）。
+    /// </summary>
+    public void Save(AppConfig config, bool allowOverwrite)
     {
         if (SaveBlocked) throw new InvalidOperationException("設定の読み込みが完了するまで保存できません。");
         System.IO.Directory.CreateDirectory(_directory);
         var tmp = FilePath + ".tmp";
-        File.WriteAllText(tmp, JsonSerializer.Serialize(config, Options));
-        // 初回保存までに元の設定が現れた場合も、それを初期設定で置き換えない。
-        File.Move(tmp, FilePath, overwrite: !_createOnly);
-        _createOnly = false;
+        try
+        {
+            File.WriteAllText(tmp, JsonSerializer.Serialize(config, Options));
+            if (!allowOverwrite && _createOnly && File.Exists(FilePath))
+                throw new ConfigConflictException(FilePath);
+            File.Move(tmp, FilePath, overwrite: allowOverwrite || !_createOnly);
+            _createOnly = false;
+        }
+        catch
+        {
+            // 失敗した内容を残さない（次回の保存で紛らわしくならないように）。
+            try { File.Delete(tmp); } catch { }
+            throw;
+        }
     }
+
+    /// <summary>利用者が「この設定で上書きする」を選ぶまで、自動保存を止める。</summary>
+    public void BlockSaves() => SaveBlocked = true;
 }
+
+/// <summary>初回保存までに、別の設定ファイルが現れた。</summary>
+public sealed class ConfigConflictException(string path)
+    : IOException($"別の設定ファイルが現れました。この設定で上書きするか選んでください。\n{path}");
+
 
 public sealed class FenceItem
 {

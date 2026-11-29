@@ -26,9 +26,9 @@ public sealed class ConfigRecoveryTests : IDisposable
         var store = new ConfigStore(_dir);
         var fresh = store.Load();
         File.WriteAllText(store.FilePath, "{}");
-        Assert.Throws<IOException>(() => store.Save(fresh));
+        Assert.Throws<ConfigConflictException>(() => store.Save(fresh));
         Assert.Equal("{}", File.ReadAllText(store.FilePath));
-        store.Save(store.Load());
+        store.Save(store.Load(), allowOverwrite: true);
     }
 
     [Fact]
@@ -80,5 +80,60 @@ public sealed class ConfigRecoveryTests : IDisposable
         Assert.Equal(broken, File.ReadAllText(backup));
         Assert.Empty(store.Load().Fences);
         Assert.Null(store.RecoveryBackupPath);
+    }
+
+    [Fact]
+    public void FirstSave_WhenAnotherConfigAppears_ThrowsConflictAndLeavesNoTempFile()
+    {
+        var store = new ConfigStore(Path.Combine(_dir, "conflict"));
+        Directory.CreateDirectory(Path.GetDirectoryName(store.FilePath)!);
+        var fresh = store.Load();
+        File.WriteAllText(store.FilePath, "{}");
+
+        var conflict = Assert.Throws<ConfigConflictException>(() => store.Save(fresh));
+
+        Assert.Contains("config.json", conflict.Message);
+        Assert.Equal("{}", File.ReadAllText(store.FilePath));
+        Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(store.FilePath)!, "*.tmp"));
+    }
+
+    [Fact]
+    public void ExplicitOverwrite_ReplacesTheRestoredFileAfterConfirmation()
+    {
+        var store = new ConfigStore(Path.Combine(_dir, "overwrite"));
+        Directory.CreateDirectory(Path.GetDirectoryName(store.FilePath)!);
+        var fresh = store.Load();
+        fresh.Fences.Add(new FenceConfig { Title = "この設定" });
+        File.WriteAllText(store.FilePath, "{}");
+
+        store.Save(fresh, allowOverwrite: true);
+
+        var reloaded = store.Load();
+        Assert.Equal("この設定", Assert.Single(reloaded.Fences).Title);
+        Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(store.FilePath)!, "*.tmp"));
+    }
+
+    [Fact]
+    public void BlockSaves_StopsFurtherSavesUntilReload()
+    {
+        var store = new ConfigStore(_dir);
+        var config = store.Load();
+
+        store.BlockSaves();
+
+        Assert.True(store.SaveBlocked);
+        Assert.Throws<InvalidOperationException>(() => store.Save(config));
+    }
+
+    [Fact]
+    public void FailedSave_LeavesNoTempFileBehind()
+    {
+        var store = new ConfigStore(_dir);
+        var config = store.Load();
+        // 保存先を開いている間は置き換えに失敗する（内容は壊さない）
+        using (File.Open(store.FilePath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+            Assert.ThrowsAny<Exception>(() => store.Save(config));
+
+        Assert.Empty(Directory.GetFiles(_dir, "*.tmp"));
     }
 }
