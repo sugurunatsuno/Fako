@@ -9,6 +9,7 @@ internal static class DownloadPaths
 {
     internal static string SaveFile(string path, Action<Stream> write, bool overwrite = false)
     {
+        EnsureParent(path);
         var staging = StagingPath(path);
         // 作成に失敗した場合は、既存の一時ファイルを後始末の対象にしない。
         var stream = new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None);
@@ -28,6 +29,7 @@ internal static class DownloadPaths
 
     internal static string SaveDirectory(string path, Action<string> fill)
     {
+        EnsureParent(path);
         var staging = StagingPath(path);
         // Directory.CreateDirectory は既存フォルダーでも成功する。自分が作ったものだけを使う。
         if (!CreateDirectoryW(staging, IntPtr.Zero))
@@ -42,6 +44,13 @@ internal static class DownloadPaths
             CleanUp(() => Directory.Delete(staging, recursive: true));
             throw;
         }
+    }
+
+    /// <summary>転送先の親が無ければ作る（呼び出し側に「親を作る」約束を負わせない）。</summary>
+    private static void EnsureParent(string path)
+    {
+        var directory = Path.GetDirectoryName(Path.GetFullPath(path));
+        if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
     }
 
     private static string StagingPath(string path) =>

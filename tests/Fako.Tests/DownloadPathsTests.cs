@@ -98,4 +98,26 @@ public class DownloadPathsTests : IDisposable
         Assert.Equal("old", File.ReadAllText(Path.Combine(path, "child")));
         Assert.Equal(path, Assert.Single(Directory.GetFileSystemEntries(_dir)));
     }
+
+    [Fact]
+    public void SaveFile_MissingParent_CreatesIt()
+    {
+        var target = Path.Combine(_dir, "nested", "deeper", "file.bin");
+
+        var saved = DownloadPaths.SaveFile(target, s => s.WriteByte(7));
+
+        Assert.Equal(target, saved);
+        Assert.Equal(new byte[] { 7 }, File.ReadAllBytes(target));
+    }
+
+    [Fact]
+    public void SaveDirectory_MissingParent_CreatesIt()
+    {
+        var target = Path.Combine(_dir, "nested", "deeper", "folder");
+
+        var saved = DownloadPaths.SaveDirectory(target, dir => File.WriteAllText(Path.Combine(dir, "a.txt"), "a"));
+
+        Assert.Equal(target, saved);
+        Assert.Equal("a", File.ReadAllText(Path.Combine(target, "a.txt")));
+    }
 }

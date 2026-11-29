@@ -1,6 +1,7 @@
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
+using System.Windows;
 using System.Windows.Threading;
 
 namespace Fako.Remote;
@@ -16,6 +17,7 @@ internal sealed class RemoteDownloadStream : IStream
     private readonly string _name;
     private Task<string>? _task;
     private FileStream? _file;
+    private string? _path;
 
     /// <param name="start">ダウンロードを開始し、できあがったローカル パスを返す処理。</param>
     /// <param name="size">事前に分かっているサイズ（Stat を待たせないために使う）。</param>
@@ -33,8 +35,8 @@ internal sealed class RemoteDownloadStream : IStream
         {
             if (_file != null) return _file;
             _task ??= _start();
-            var path = _task.GetAwaiter().GetResult(); // 読む側のスレッドで待つ（UI スレッドではない）
-            _file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            _path ??= _task.GetAwaiter().GetResult(); // 読む側のスレッドで待つ（UI スレッドではない）
+            _file = new FileStream(_path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             return _file;
         }
     }
@@ -43,7 +45,12 @@ internal sealed class RemoteDownloadStream : IStream
     {
         int n = File.Read(pv, 0, cb);
         if (pcbRead != IntPtr.Zero) Marshal.WriteInt32(pcbRead, n);
-        if (n == 0) _file?.Dispose(); // 読み終わったら閉じる（一時ファイルを掴みっぱなしにしない）
+        if (n == 0)
+        {
+            // 読み終わったら閉じる（一時ファイルを掴みっぱなしにしない）。参照は残し、必要なら開き直す。
+            _file?.Dispose();
+            _file = null;
+        }
     }
 
     public void Seek(long dlibMove, int dwOrigin, IntPtr plibNewPosition)
@@ -62,6 +69,7 @@ internal sealed class RemoteDownloadStream : IStream
             pwcsName = (grfStatFlag & 1) != 0 ? null! : _name, // STATFLAG_NONAME
         };
         if (_file != null) pstatstg.cbSize = _file.Length;
+        else if (_path != null && System.IO.File.Exists(_path)) pstatstg.cbSize = new FileInfo(_path).Length;
     }
 
     public void CopyTo(IStream pstm, long cb, IntPtr pcbRead, IntPtr pcbWritten)
@@ -95,9 +103,29 @@ internal static class DispatcherWait
     /// <paramref name="task"/> の完了を待つ。<paramref name="pump"/> が true なら、
     /// 待っている間も他のウィンドウの操作や描画を止めない（UI スレッド上でのみ使う）。
     /// </summary>
+    public static void Wait(Task task, bool pump)
+    {
+        if (!pump || task.IsCompleted || !IsUiThread)
+        {
+            task.GetAwaiter().GetResult();
+            return;
+        }
+        PumpUntil(task);
+        task.GetAwaiter().GetResult();
+    }
+
     public static T Result<T>(Task<T> task, bool pump)
     {
-        if (!pump || task.IsCompleted) return task.GetAwaiter().GetResult();
+        if (!pump || task.IsCompleted || !IsUiThread) return task.GetAwaiter().GetResult();
+        PumpUntil(task);
+        return task.GetAwaiter().GetResult();
+    }
+
+    private static bool IsUiThread =>
+        Application.Current is { } app && app.Dispatcher.CheckAccess();
+
+    private static void PumpUntil(Task task)
+    {
 
         var frame = new DispatcherFrame();
         var timer = new DispatcherTimer(DispatcherPriority.Background)
@@ -121,6 +149,5 @@ internal static class DispatcherWait
             timer.Stop();
             timer.Tick -= Tick;
         }
-        return task.GetAwaiter().GetResult();
     }
 }

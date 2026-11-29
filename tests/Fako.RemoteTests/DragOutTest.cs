@@ -1,5 +1,6 @@
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
 using Fako.Remote;
 using ComIDataObject = System.Runtime.InteropServices.ComTypes.IDataObject;
 
@@ -49,7 +50,11 @@ internal static class DragOutTest
             return local;
         }
 
-        var data = new RemoteDataObject(top.Select(e => e.FullName).ToArray(), "fence-x", Expand, Download);
+        // アプリと同じく、中身はストリームとして要求された時点でダウンロードする
+        IStream OpenStream(RemoteEntry e) => new RemoteDownloadStream(
+            () => Task.Run(() => Download(e)), e.Length, e.Name);
+
+        var data = new RemoteDataObject(top.Select(e => e.FullName).ToArray(), "fence-x", Expand, OpenStream, Download);
         Marshal.ThrowExceptionForHR(CreateObjrefMoniker(data, out var moniker));
         Marshal.ThrowExceptionForHR(CreateBindCtx(0, out var ctx));
         moniker.GetDisplayName(ctx, null, out var name);
