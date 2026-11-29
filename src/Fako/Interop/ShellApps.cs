@@ -6,7 +6,7 @@ namespace Fako.Interop;
 
 /// <summary>
 /// Windows Shell COM API（FOLDERID_AppsFolder）でインストール済みアプリの表示名・AppId・アイコンを取得する。
-/// UI スレッド（STA）から呼ぶこと。
+/// STA スレッドから呼ぶこと。
 /// </summary>
 internal static class ShellApps
 {
@@ -16,34 +16,15 @@ internal static class ShellApps
 
     private static readonly object CacheLock = new();
     private static IReadOnlyList<AppEntry>? s_cachedEntries;
+    private static long s_generation;
 
     public static bool HasCache
     {
         get { lock (CacheLock) return s_cachedEntries != null; }
     }
 
-    public static IReadOnlyList<AppEntry> Enumerate()
-    {
-        lock (CacheLock)
-        {
-            if (s_cachedEntries is { } cached)
-                return cached;
-
-            var results = new List<AppEntry>();
-            if (!EnumerateCom(child =>
-            {
-                if (TryReadEntry(child, out var entry))
-                    results.Add(entry);
-                return true;
-            }))
-            {
-                return results;
-            }
-
-            s_cachedEntries = Array.AsReadOnly(results.ToArray());
-            return s_cachedEntries;
-        }
-    }
+    public static IReadOnlyList<AppEntry> Enumerate() =>
+        EnumerateAndFetchIcons(0, static _ => false, static (_, _) => { });
 
     /// <summary>
     /// 未キャッシュ時に FOLDERID_AppsFolder を 1 回だけ列挙し、エントリ一覧のキャッシュ構築と
@@ -54,29 +35,32 @@ internal static class ShellApps
         Func<AppEntry, bool> shouldFetchIcon,
         Action<string, ImageSource?> onIcon)
     {
+        long generation;
         lock (CacheLock)
         {
-            if (s_cachedEntries is { } cached)
-                return cached;
+            if (s_cachedEntries is { } cached) return cached;
+            generation = s_generation;
+        }
 
-            var results = new List<AppEntry>();
-            var size = new SIZE { cx = px, cy = px };
-            bool ok = EnumerateCom(child =>
+        // COM 列挙やアイコン取得中に UI からの無効化をブロックしない。
+        var results = new List<AppEntry>();
+        var size = new SIZE { cx = px, cy = px };
+        bool ok = EnumerateCom(child =>
+        {
+            if (TryReadEntry(child, out var entry))
             {
-                if (TryReadEntry(child, out var entry))
-                {
-                    results.Add(entry);
-                    if (px > 0 && shouldFetchIcon(entry))
-                        onIcon(entry.ParsingPath, GetIconFromItem(child, size, entry.AppId));
-                }
-                return true;
-            });
-
-            if (!ok)
-                return results;
-
-            s_cachedEntries = Array.AsReadOnly(results.ToArray());
-            return s_cachedEntries;
+                results.Add(entry);
+                if (px > 0 && shouldFetchIcon(entry))
+                    onIcon(entry.ParsingPath, GetIconFromItem(child, size, entry.AppId));
+            }
+            return true;
+        });
+        if (!ok) return results;
+        var snapshot = results.AsReadOnly();
+        lock (CacheLock)
+        {
+            if (generation != s_generation) return snapshot;
+            return s_cachedEntries ??= snapshot;
         }
     }
 
@@ -154,7 +138,10 @@ internal static class ShellApps
     public static void InvalidateCache()
     {
         lock (CacheLock)
+        {
+            ++s_generation;
             s_cachedEntries = null;
+        }
     }
 
     private static bool EnumerateCom(Func<IShellItem, bool> onItem)

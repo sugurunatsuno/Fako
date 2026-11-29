@@ -11,28 +11,46 @@ namespace Fako.Interop;
 
 /// <summary>
 /// シェル（エクスプローラー）と同じ表示名・種類・アイコン／サムネイルを取得する。
-/// UI スレッド（STA）から呼ぶこと。
+/// STA スレッドから呼ぶこと。キャッシュを共有する画像はすべて Freeze 済み。
 /// </summary>
 internal static class ShellIcons
 {
     private sealed record Meta(string Name, bool Exists, bool IsFolder, string TypeName, long? Size, DateTime? Modified);
 
-    private static readonly Dictionary<string, Meta> MetaCache = new(StringComparer.OrdinalIgnoreCase);
-    private static readonly Dictionary<string, Dictionary<int, ImageSource?>> IconCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly record struct IconKey(string Path, int Size, bool Virtual = false);
+    private sealed class IconKeyComparer : IEqualityComparer<IconKey>
+    {
+        public bool Equals(IconKey a, IconKey b) => a.Size == b.Size && a.Virtual == b.Virtual &&
+            StringComparer.OrdinalIgnoreCase.Equals(a.Path, b.Path);
+        public int GetHashCode(IconKey key) => HashCode.Combine(StringComparer.OrdinalIgnoreCase.GetHashCode(key.Path), key.Size, key.Virtual);
+    }
+
+    // ローカル・アプリ・SSH の画像全体で共有する予算。null の負のキャッシュや小画像も件数で制限する。
+    private const long ImageBudget = 64L * 1024 * 1024;
+    private static readonly BoundedCache<IconKey, ImageSource?> IconCache = new(2048, ImageBudget, new IconKeyComparer());
+    private static readonly BoundedCache<string, Meta> MetaCache = new(4096, 4096, StringComparer.OrdinalIgnoreCase);
+    private static readonly BoundedCache<string, string> VirtualTypeCache = new(512, 512, StringComparer.OrdinalIgnoreCase);
+
+    private static long ImageWeight(ImageSource? icon) => icon is BitmapSource b
+        ? Math.Max(1, (long)b.PixelWidth * b.PixelHeight * 4) : 1;
 
     public static FenceItem CreateItem(string path, int iconPx)
     {
+        var iconGeneration = IconCache.Generation;
         var meta = GetMeta(path);
-        var icon = GetIcon(path, iconPx, meta.Exists);
+        var icon = GetIcon(path, iconPx, meta.Exists, iconGeneration);
         return new FenceItem(path, meta.Name, meta.Exists, meta.IsFolder, meta.TypeName, meta.Size, meta.Modified, icon);
     }
 
     private const int BulkIconFetchThreshold = 48;
 
-    public static FenceItem CreateAppItem(AppEntry entry, int iconPx)
+    public static FenceItem CreateAppItem(AppEntry entry, int iconPx) =>
+        CreateAppItem(entry, iconPx, MetaCache.Generation, IconCache.Generation);
+
+    private static FenceItem CreateAppItem(AppEntry entry, int iconPx, long metaGeneration, long iconGeneration)
     {
-        MetaCache[entry.ParsingPath] = new Meta(entry.DisplayName, true, false, "アプリケーション", null, null);
-        var icon = GetIcon(entry.ParsingPath, iconPx, exists: true);
+        MetaCache.SetIfCurrent(metaGeneration, entry.ParsingPath, new Meta(entry.DisplayName, true, false, "アプリケーション", null, null));
+        var icon = GetIcon(entry.ParsingPath, iconPx, true, iconGeneration);
         return new FenceItem(entry.ParsingPath, entry.DisplayName, true, false, "アプリケーション", null, null, icon);
     }
 
@@ -42,6 +60,8 @@ internal static class ShellIcons
     /// </summary>
     public static List<FenceItem> CreateAppItems(bool hideNoise, int iconPx)
     {
+        var metaGeneration = MetaCache.Generation;
+        var iconGeneration = IconCache.Generation;
         IReadOnlyList<AppEntry> entries;
         if (!ShellApps.HasCache && iconPx > 0)
         {
@@ -51,7 +71,7 @@ internal static class ShellIcons
                 entry => seen.Add(entry.AppId)
                          && (!hideNoise || !AppsListing.IsNoiseApp(entry.DisplayName, entry.AppId))
                          && !HasAppIcon(entry.ParsingPath, iconPx),
-                (parsingPath, icon) => SetAppIcon(parsingPath, iconPx, icon));
+                (parsingPath, icon) => SetIcon(iconGeneration, new IconKey(parsingPath, iconPx), icon));
             entries = AppsListing.Filter(raw, hideNoise);
         }
         else
@@ -69,26 +89,22 @@ internal static class ShellIcons
                 if (missingIds.Count >= BulkIconFetchThreshold)
                 {
                     ShellApps.FetchIcons(missingIds, iconPx, (appId, icon) =>
-                        SetAppIcon(FolderListing.AppPrefix + appId, iconPx, icon));
+                        SetIcon(iconGeneration, new IconKey(FolderListing.AppPrefix + appId, iconPx), icon));
                 }
             }
         }
 
         var items = new List<FenceItem>(entries.Count);
         foreach (var entry in entries)
-            items.Add(CreateAppItem(entry, iconPx));
+            items.Add(CreateAppItem(entry, iconPx, metaGeneration, iconGeneration));
         return items;
     }
 
     private static bool HasAppIcon(string parsingPath, int px) =>
-        IconCache.TryGetValue(parsingPath, out var bySize) && bySize.ContainsKey(px);
+        IconCache.TryGetValue(new IconKey(parsingPath, px), out _);
 
-    private static void SetAppIcon(string parsingPath, int px, ImageSource? icon)
-    {
-        if (!IconCache.TryGetValue(parsingPath, out var bySize))
-            IconCache[parsingPath] = bySize = new Dictionary<int, ImageSource?>();
-        bySize[px] = icon;
-    }
+    private static void SetIcon(long generation, IconKey key, ImageSource? icon) =>
+        IconCache.SetIfCurrent(generation, key, icon, ImageWeight(icon));
 
     public static string GetName(string path) => GetMeta(path).Name;
 
@@ -96,29 +112,29 @@ internal static class ShellIcons
     // 手元に無い項目（SSH 先のファイルなど）: 拡張子から種類名とアイコンを決める
     // ------------------------------------------------------------------
 
-    private static readonly Dictionary<string, string> VirtualTypeCache = new(StringComparer.OrdinalIgnoreCase);
-    private static readonly Dictionary<string, ImageSource?> VirtualIconCache = new(StringComparer.OrdinalIgnoreCase);
-
     public static FenceItem CreateVirtualItem(string id, string name, bool isFolder, long? size, DateTime? modified, int iconPx)
     {
         var ext = isFolder ? "<folder>" : System.IO.Path.GetExtension(name);
         var probe = isFolder ? "folder" : "file" + ext; // SHGetFileInfo に渡す架空の名前
 
+        var typeGeneration = VirtualTypeCache.Generation;
+        var iconGeneration = IconCache.Generation;
         if (!VirtualTypeCache.TryGetValue(ext, out var type))
         {
             var info = new SHFILEINFO();
             SHGetFileInfo(probe, isFolder ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL, ref info,
                 (uint)Marshal.SizeOf<SHFILEINFO>(), SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES);
             type = string.IsNullOrEmpty(info.szTypeName) ? (isFolder ? "ファイル フォルダー" : "ファイル") : info.szTypeName;
-            VirtualTypeCache[ext] = type;
+            VirtualTypeCache.SetIfCurrent(typeGeneration, ext, type);
         }
 
         var listId = iconPx <= 32 ? SHIL_LARGE : iconPx <= 64 ? SHIL_EXTRALARGE : SHIL_JUMBO;
-        var iconKey = $"{listId}|{ext}";
-        if (!VirtualIconCache.TryGetValue(iconKey, out var icon))
+        var iconKey = new IconKey(ext, listId, Virtual: true);
+        ImageSource? icon = null;
+        if (iconPx > 0 && !IconCache.TryGetValue(iconKey, out icon))
         {
             icon = GetSystemImageListIcon(probe, isFolder, listId);
-            VirtualIconCache[iconKey] = icon;
+            SetIcon(iconGeneration, iconKey, icon);
         }
         return new FenceItem(id, name, true, isFolder, type, isFolder ? null : size, modified, icon);
     }
@@ -177,33 +193,38 @@ internal static class ShellIcons
 
     public static void Invalidate(IEnumerable<string> paths)
     {
-        foreach (var p in paths)
-        {
-            MetaCache.Remove(p);
-            IconCache.Remove(p);
-        }
+        var changed = new HashSet<string>(paths, StringComparer.OrdinalIgnoreCase);
+        if (changed.Count == 0) return;
+        MetaCache.InvalidateWhere(changed.Contains);
+        IconCache.InvalidateWhere(key => !key.Virtual && changed.Contains(key.Path));
     }
 
     /// <summary>アプリ一覧項目（shell:AppsFolder\...）のメタデータ・アイコンキャッシュを破棄する。</summary>
     public static void InvalidateApps()
     {
-        foreach (var key in MetaCache.Keys.Where(FolderListing.IsAppItem).ToList())
-            MetaCache.Remove(key);
-        foreach (var key in IconCache.Keys.Where(FolderListing.IsAppItem).ToList())
-            IconCache.Remove(key);
+        MetaCache.InvalidateWhere(FolderListing.IsAppItem);
+        IconCache.InvalidateWhere(key => !key.Virtual && FolderListing.IsAppItem(key.Path));
+    }
+
+    public static void InvalidateAll()
+    {
+        MetaCache.InvalidateWhere(static _ => true);
+        IconCache.InvalidateWhere(static _ => true);
+        VirtualTypeCache.InvalidateWhere(static _ => true);
     }
 
     // ------------------------------------------------------------------
 
     private static Meta GetMeta(string path)
     {
+        var generation = MetaCache.Generation;
         // ごみ箱・PC などのシェル項目（"::{GUID}"）。ファイルではないので、シェルに名前を聞けたら「ある」とみなす
         if (FolderListing.IsShellItem(path))
         {
             if (MetaCache.TryGetValue(path, out var shellCached)) return shellCached;
             var shellName = GetDisplayName(path);
             var shellMeta = new Meta(shellName ?? path, shellName != null, true, "システム フォルダー", null, null);
-            MetaCache[path] = shellMeta;
+            MetaCache.SetIfCurrent(generation, path, shellMeta);
             return shellMeta;
         }
 
@@ -214,7 +235,7 @@ internal static class ShellIcons
             var appId = FolderListing.ExtractAppId(path);
             var appName = ShellApps.GetDisplayName(appId);
             var appMeta = new Meta(appName ?? appId, appName != null, false, "アプリケーション", null, null);
-            MetaCache[path] = appMeta;
+            MetaCache.SetIfCurrent(generation, path, appMeta);
             return appMeta;
         }
 
@@ -244,21 +265,21 @@ internal static class ShellIcons
         catch (UnauthorizedAccessException) { }
 
         var meta = new Meta(name, exists, isFolder, type, size, modified);
-        MetaCache[path] = meta;
+        MetaCache.SetIfCurrent(generation, path, meta);
         return meta;
     }
 
-    private static ImageSource? GetIcon(string path, int px, bool exists)
+    private static ImageSource? GetIcon(string path, int px, bool exists, long generation)
     {
-        if (!IconCache.TryGetValue(path, out var bySize))
-            IconCache[path] = bySize = new Dictionary<int, ImageSource?>();
-        if (bySize.TryGetValue(px, out var cached))
+        if (px <= 0) return null;
+        var key = new IconKey(path, px);
+        if (IconCache.TryGetValue(key, out var cached))
             return cached;
 
         ImageSource? icon = FolderListing.IsAppItem(path)
             ? ShellApps.GetIcon(FolderListing.ExtractAppId(path), px)
             : (exists ? GetShellImage(path, px) : null) ?? GetIconByExtension(path);
-        bySize[px] = icon;
+        SetIcon(generation, key, icon);
         return icon;
     }
 
