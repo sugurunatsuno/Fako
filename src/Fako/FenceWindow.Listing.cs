@@ -1,6 +1,7 @@
 using System.IO;
 using System.Windows;
 using System.Windows.Media;
+using System.Windows.Threading;
 using Fako.Controls;
 using Fako.Interop;
 using Fako.Models;
@@ -31,8 +32,10 @@ public partial class FenceWindow
         public required bool[] Fetched { get; init; }
         public required int IconPx { get; init; }
         public required string PageId { get; init; }
+        /// <summary>この一覧だけのための中断トークン（一覧本体のタスクより長生きする）。</summary>
         public required CancellationTokenSource Cts { get; init; }
         public bool Busy { get; set; }
+        public bool ReportedError { get; set; }
     }
 
     private void CloseLocalListing()
@@ -47,8 +50,12 @@ public partial class FenceWindow
         var cts = _listingCts;
         _listingCts = null;
         _currentListing = null;
+        var icons = _iconLoad;
         _iconLoad = null;
         try { cts?.Cancel(); }
+        catch (ObjectDisposedException) { }
+        // アイコンの読み込みは一覧のタスクと独立して続くので、こちらも止める。
+        try { icons?.Cts.Cancel(); }
         catch (ObjectDisposedException) { }
     }
 
@@ -96,7 +103,7 @@ public partial class FenceWindow
                 Fetched = new bool[ordered.Count],
                 IconPx = iconPx,
                 PageId = pageId,
-                Cts = cts,
+                Cts = new CancellationTokenSource(),
             };
             QueueVisibleIcons();
         }
@@ -167,6 +174,8 @@ public partial class FenceWindow
     private async Task FetchIconsAsync(IconLoadState state, int[] batch)
     {
         state.Busy = true;
+        // Dispose 後でも安全に使えるよう、トークンはここで受け取っておく。
+        var token = state.Cts.Token;
         try
         {
             var targets = batch.Select(i => state.Items[i]).ToArray();
@@ -175,13 +184,13 @@ public partial class FenceWindow
             {
                 icons = await ShellListingWorker.InvokeAsync(
                     () => targets.Select(t => ShellIcons.CreateItem(t.Path, state.IconPx).Icon).ToArray(),
-                    state.Cts.Token).ConfigureAwait(true);
+                    token).ConfigureAwait(true);
             }
             catch (OperationCanceledException)
             {
                 return;
             }
-            if (IsStale(state.Cts, state.PageId) || !ReferenceEquals(_iconLoad, state)) return;
+            if (IsIconStale(state)) return;
 
             var selected = ItemsList.SelectedItems.Cast<FenceItem>().Select(i => i.Path).ToHashSet(PathComparer);
             bool selectionTouched = false;
@@ -210,7 +219,14 @@ public partial class FenceWindow
         }
         catch (Exception ex)
         {
-            Log.Error("サムネイルを読み込めません", ex);
+            // 同じバッチを何度も投げ直さないよう、失敗した範囲も「試した」ことにする。
+            foreach (var index in batch) state.Fetched[index] = true;
+            if (!state.ReportedError)
+            {
+                state.ReportedError = true;
+                Log.Error("サムネイルを読み込めません", ex);
+            }
+            return;
         }
         finally
         {
@@ -218,8 +234,14 @@ public partial class FenceWindow
         }
 
         // 表示範囲が広い・スクロールしたなどで、まだ足りない分を続けて読む。
-        if (ReferenceEquals(_iconLoad, state)) QueueVisibleIcons();
+        // 同期のまま再帰すると、連続して失敗したときにスタックを使い切るので、一度 UI に返す。
+        if (ReferenceEquals(_iconLoad, state))
+            Dispatcher.BeginInvoke(DispatcherPriority.Background, QueueVisibleIcons);
     }
+
+    /// <summary>この一覧のアイコン読み込みを続けてよいか。</summary>
+    private bool IsIconStale(IconLoadState state) =>
+        _listingClosed || !ReferenceEquals(_iconLoad, state) || Config.Id != state.PageId || state.Cts.IsCancellationRequested;
 
     /// <summary>表示中の範囲と、そこから 1 画面ほど先の未取得分を返す。</summary>
     private int[] NextIconBatch(IconLoadState state)

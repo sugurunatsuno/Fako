@@ -296,6 +296,13 @@ internal static class ShellIcons
 
     private static string? GetDisplayName(string path)
     {
+        // 通常のファイル・フォルダーは SHGetFileInfo 1 回で表示名が取れる（COM より 3 倍ほど速い）。
+        // シェル項目や解決できないパスは従来どおり COM で試す。
+        var fast = new SHFILEINFO();
+        if (SHGetFileInfo(path, 0, ref fast, (uint)Marshal.SizeOf<SHFILEINFO>(), SHGFI_DISPLAYNAME) != IntPtr.Zero
+            && !string.IsNullOrEmpty(fast.szDisplayName))
+            return fast.szDisplayName;
+
         IShellItem? item = null;
         try
         {
@@ -534,6 +541,7 @@ internal static class ShellIcons
 
     private const uint SHGFI_ICON = 0x000000100;
     private const uint SHGFI_TYPENAME = 0x000000400;
+    private const uint SHGFI_DISPLAYNAME = 0x000000200;
     private const uint SHGFI_LARGEICON = 0x000000000;
     private const uint SHGFI_USEFILEATTRIBUTES = 0x000000010;
     private const uint FILE_ATTRIBUTE_NORMAL = 0x80;

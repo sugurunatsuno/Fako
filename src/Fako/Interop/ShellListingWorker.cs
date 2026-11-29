@@ -4,30 +4,42 @@ namespace Fako.Interop;
 
 /// <summary>
 /// シェル（COM）を触る処理専用の STA スレッド。UI スレッドを止めず、
-/// 画像取得などの重い処理を 1 本のスレッドに直列化する（シェルの並行呼び出しを避ける）。
+/// 画像取得などの重い処理を少数のスレッドに直列化する。
+/// 1 本だとアプリ一覧のような長い処理が他のフェンスの表示を待たせるため、複数本を回して使う。
 /// </summary>
 internal static class ShellListingWorker
 {
-    private static readonly Dispatcher Dispatcher = Start();
+    private static readonly Dispatcher[] Workers = StartWorkers();
+    private static int _next;
 
-    private static Dispatcher Start()
+    /// <summary>同時に動くシェル用スレッドの数。</summary>
+    internal static int WorkerCount => Workers.Length;
+
+    private static Dispatcher[] StartWorkers()
     {
-        Dispatcher? dispatcher = null;
-        using var ready = new ManualResetEventSlim();
-        var thread = new Thread(() =>
+        // シェルの拡張（サムネイル取得など）を同時に呼びすぎない範囲で並列化する。
+        int count = Math.Clamp(Environment.ProcessorCount / 2, 2, 4);
+        var workers = new Dispatcher[count];
+        for (int i = 0; i < count; i++)
         {
-            dispatcher = Dispatcher.CurrentDispatcher;
-            ready.Set();
-            Dispatcher.Run();
-        })
-        {
-            IsBackground = true,
-            Name = "Fako shell listing",
-        };
-        thread.SetApartmentState(ApartmentState.STA);
-        thread.Start();
-        ready.Wait();
-        return dispatcher!;
+            Dispatcher? dispatcher = null;
+            using var ready = new ManualResetEventSlim();
+            var thread = new Thread(() =>
+            {
+                dispatcher = Dispatcher.CurrentDispatcher;
+                ready.Set();
+                Dispatcher.Run();
+            })
+            {
+                IsBackground = true,
+                Name = $"Fako shell listing {i + 1}",
+            };
+            thread.SetApartmentState(ApartmentState.STA);
+            thread.Start();
+            ready.Wait();
+            workers[i] = dispatcher!;
+        }
+        return workers;
     }
 
     /// <summary>ワーカー スレッドで <paramref name="work"/> を実行する。</summary>
@@ -35,7 +47,8 @@ internal static class ShellListingWorker
     {
         if (cancellationToken.IsCancellationRequested) return Task.FromCanceled<T>(cancellationToken);
         var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
-        Dispatcher.InvokeAsync(() =>
+        var dispatcher = Workers[(int)((uint)Interlocked.Increment(ref _next) % Workers.Length)];
+        dispatcher.InvokeAsync(() =>
         {
             if (cancellationToken.IsCancellationRequested)
             {

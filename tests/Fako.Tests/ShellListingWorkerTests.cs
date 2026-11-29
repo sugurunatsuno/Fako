@@ -19,10 +19,10 @@ public sealed class ShellListingWorkerTests
     }
 
     [Fact]
-    public async Task Serializes_concurrent_work()
+    public async Task Runs_concurrent_work_on_a_bounded_number_of_threads()
     {
         int running = 0, maxRunning = 0;
-        var jobs = Enumerable.Range(0, 6).Select(_ => ShellListingWorker.InvokeAsync(() =>
+        var jobs = Enumerable.Range(0, 12).Select(_ => ShellListingWorker.InvokeAsync(() =>
         {
             int now = Interlocked.Increment(ref running);
             maxRunning = Math.Max(maxRunning, now);
@@ -33,7 +33,7 @@ public sealed class ShellListingWorkerTests
 
         await Task.WhenAll(jobs);
 
-        Assert.Equal(1, maxRunning);
+        Assert.InRange(maxRunning, 1, ShellListingWorker.WorkerCount);
     }
 
     [Fact]
