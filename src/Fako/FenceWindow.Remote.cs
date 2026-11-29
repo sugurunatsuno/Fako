@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -490,18 +491,22 @@ public partial class FenceWindow
     /// <summary>
     /// SSH フェンスからのドラッグ。エクスプローラーへドロップすると、その時点でダウンロードして渡す（仮想ファイル）。
     /// 同じフェンスの中でフォルダーの上へ落とすと移動。
+    /// 転送はエクスプローラー側のスレッドで進むので、転送中もフェンスは操作できる。
     /// </summary>
     private void StartRemoteDrag(List<FenceItem> items)
     {
         var entries = items.Select(i => _remoteEntries.TryGetValue(i.Path, out var e) ? e : null).OfType<RemoteEntry>().ToList();
         if (entries.Count == 0) return;
+        // ドラッグ中にタブを切り替えても、このドラッグは元の接続のまま扱う。
         var session = Session;
+        var pageId = Config.Id;
         var dragDir = Path.Combine(TempRoot, "drag", Guid.NewGuid().ToString("N"));
+        CleanOldDragStaging();
 
-        // ここで呼ばれる処理は、エクスプローラーからの要求で UI スレッド上で同期的に実行される
-        List<RemoteDataObject.VirtualFile> Expand()
+        // フォルダーの中身は、ドロップ先が一覧を要求したときに必要になる。
+        // 列挙はワーカーで進め、待つ間もメッセージを処理して UI を止めない。
+        var expanding = Task.Run(() =>
         {
-            SetRemoteStatus("ドラッグする項目を調べています…");
             var result = new List<RemoteDataObject.VirtualFile>();
             void Add(RemoteEntry e, string rel)
             {
@@ -516,20 +521,51 @@ public partial class FenceWindow
                     result.Add(new(rel, e, false, e.Length, e.LastWriteTime));
                 }
             }
+            foreach (var e in entries) Add(e, RemoteSession.SafeName(e.Name));
+            return result;
+        });
+
+        List<RemoteDataObject.VirtualFile> Expand()
+        {
+            if (expanding.IsCompleted) return expanding.GetAwaiter().GetResult();
+            SetRemoteStatus("ドラッグする項目を調べています…");
             try
             {
-                foreach (var e in entries) Add(e, RemoteSession.SafeName(e.Name));
+                return DispatcherWait.Result(expanding, pump: true);
             }
             finally
             {
                 SetRemoteStatus(_remoteIdleStatus);
             }
-            return result;
         }
 
+        IStream OpenStream(RemoteEntry e)
+        {
+            var local = LocalDragPath(dragDir, e);
+            return new RemoteDownloadStream(async () =>
+            {
+                SetRemoteStatus($"ダウンロード中: {e.Name}");
+                try
+                {
+                    await Task.Run(() => session.DownloadToAsync(e, local));
+                    return local;
+                }
+                catch (Exception ex)
+                {
+                    Log.Error($"SSH: ドラッグでのダウンロードに失敗 {e.FullName}", ex);
+                    throw;
+                }
+                finally
+                {
+                    SetRemoteStatus(_remoteIdleStatus);
+                }
+            }, e.Length, RemoteSession.SafeName(e.Name));
+        }
+
+        // ストリームを扱えない相手（HGLOBAL のみを要求するアプリ）向けの経路。
         string Download(RemoteEntry e)
         {
-            var local = Path.Combine(dragDir, StableHash(e.FullName), RemoteSession.SafeName(e.Name));
+            var local = LocalDragPath(dragDir, e);
             Directory.CreateDirectory(Path.GetDirectoryName(local)!);
             SetRemoteStatus($"ダウンロード中: {e.Name}");
             try
@@ -548,9 +584,29 @@ public partial class FenceWindow
             return local;
         }
 
-        var data = new RemoteDataObject(entries.Select(e => e.FullName).ToArray(), Config.Id, Expand, Download);
+        var data = new RemoteDataObject(entries.Select(e => e.FullName).ToArray(), pageId, Expand, OpenStream, Download);
         int effect = OleDrag.Run(data, OleDrag.DROPEFFECT_COPY | OleDrag.DROPEFFECT_MOVE);
         if (effect != OleDrag.DROPEFFECT_NONE) Log.Info($"SSH: dragged {entries.Count} item(s) out (effect={effect})");
+    }
+
+    private static string LocalDragPath(string dragDir, RemoteEntry e) =>
+        Path.Combine(dragDir, StableHash(e.FullName), RemoteSession.SafeName(e.Name));
+
+    /// <summary>前回までのドラッグで残った一時ファイルを片付ける（エクスプローラーが読み終えた保証は無いので、古いものだけ）。</summary>
+    private void CleanOldDragStaging()
+    {
+        var root = Path.Combine(TempRoot, "drag");
+        if (!Directory.Exists(root)) return;
+        var cutoff = DateTime.UtcNow.AddHours(-24);
+        foreach (var dir in Directory.EnumerateDirectories(root))
+        {
+            try
+            {
+                if (Directory.GetLastWriteTimeUtc(dir) > cutoff) continue;
+                Directory.Delete(dir, recursive: true);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
     }
 
     private static string[]? RemotePathsOf(DragEventArgs e) =>

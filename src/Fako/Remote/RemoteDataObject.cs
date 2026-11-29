@@ -26,18 +26,22 @@ internal sealed class RemoteDataObject : ComIDataObject
     public static readonly short CfSourceFence = Format(FenceWindow.SourceFenceFormat);
 
     private readonly Func<List<VirtualFile>> _expand;
+    private readonly Func<RemoteEntry, IStream> _openStream;
     private readonly Func<RemoteEntry, string> _download;
     private readonly string[] _remotePaths;
     private readonly string _sourceFence;
     private List<VirtualFile>? _files;
 
     /// <param name="expand">ドラッグする項目を、フォルダーの中身まで展開した一覧を作る（最初に必要になったときに 1 回だけ）。</param>
-    /// <param name="download">1 ファイルを一時フォルダーにダウンロードして、そのパスを返す（ドロップ時に呼ばれる）。</param>
-    public RemoteDataObject(string[] remotePaths, string sourceFence, Func<List<VirtualFile>> expand, Func<RemoteEntry, string> download)
+    /// <param name="openStream">中身のストリームを返す。実際のダウンロードは、読まれたときにその場で始めてよい。</param>
+    /// <param name="download">ストリームを使えない相手（HGLOBAL のみ）向けに、一時フォルダーへ丸ごとダウンロードしてパスを返す。</param>
+    public RemoteDataObject(string[] remotePaths, string sourceFence, Func<List<VirtualFile>> expand,
+        Func<RemoteEntry, IStream> openStream, Func<RemoteEntry, string> download)
     {
         _remotePaths = remotePaths;
         _sourceFence = sourceFence;
         _expand = expand;
+        _openStream = openStream;
         _download = download;
     }
 
@@ -67,16 +71,16 @@ internal sealed class RemoteDataObject : ComIDataObject
         {
             var file = Files[format.lindex];
             if (file.IsDirectory || file.Entry == null) throw new COMException("フォルダー", DV_E_FORMATETC);
-            var local = _download(file.Entry);
             if (Has(format, TYMED.TYMED_ISTREAM))
             {
-                var stream = new ComFileStream(local);
+                // ストリームの読み取りはエクスプローラー側のスレッドで起きるので、ここでは待たない。
+                var stream = _openStream(file.Entry);
                 medium.tymed = TYMED.TYMED_ISTREAM;
                 medium.unionmember = Marshal.GetComInterfaceForObject(stream, typeof(IStream));
             }
             else
             {
-                medium = HGlobal(File.ReadAllBytes(local));
+                medium = HGlobal(File.ReadAllBytes(_download(file.Entry)));
             }
         }
         else if (format.cfFormat == CfPreferredEffect && Has(format, TYMED.TYMED_HGLOBAL))
@@ -240,65 +244,6 @@ internal sealed class RemoteDataObject : ComIDataObject
         }
 
         public void Clone(out IEnumFORMATETC newEnum) => newEnum = new FormatEnumerator(formats) { _index = _index };
-    }
-
-    /// <summary>ダウンロード済みの一時ファイルを、エクスプローラーに IStream として読ませる。</summary>
-    private sealed class ComFileStream : IStream
-    {
-        private readonly FileStream _fs;
-        private readonly string _name;
-
-        public ComFileStream(string path)
-        {
-            _fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            _name = Path.GetFileName(path);
-        }
-
-        public void Read(byte[] pv, int cb, IntPtr pcbRead)
-        {
-            int n = _fs.Read(pv, 0, cb);
-            if (pcbRead != IntPtr.Zero) Marshal.WriteInt32(pcbRead, n);
-            if (n == 0) _fs.Dispose(); // 読み終わったら閉じる（一時ファイルを掴みっぱなしにしない）
-        }
-
-        public void Seek(long dlibMove, int dwOrigin, IntPtr plibNewPosition)
-        {
-            long pos = _fs.Seek(dlibMove, (SeekOrigin)dwOrigin);
-            if (plibNewPosition != IntPtr.Zero) Marshal.WriteInt64(plibNewPosition, pos);
-        }
-
-        public void Stat(out System.Runtime.InteropServices.ComTypes.STATSTG pstatstg, int grfStatFlag)
-        {
-            pstatstg = new System.Runtime.InteropServices.ComTypes.STATSTG
-            {
-                cbSize = _fs.CanRead ? _fs.Length : 0,
-                type = 2, // STGTY_STREAM
-                pwcsName = (grfStatFlag & 1) != 0 ? null! : _name, // STATFLAG_NONAME
-            };
-        }
-
-        public void CopyTo(IStream pstm, long cb, IntPtr pcbRead, IntPtr pcbWritten)
-        {
-            var buf = new byte[81920];
-            long total = 0;
-            while (total < cb)
-            {
-                int n = _fs.Read(buf, 0, (int)Math.Min(buf.Length, cb - total));
-                if (n == 0) break;
-                pstm.Write(buf.Length == n ? buf : buf[..n], n, IntPtr.Zero);
-                total += n;
-            }
-            if (pcbRead != IntPtr.Zero) Marshal.WriteInt64(pcbRead, total);
-            if (pcbWritten != IntPtr.Zero) Marshal.WriteInt64(pcbWritten, total);
-        }
-
-        public void Write(byte[] pv, int cb, IntPtr pcbWritten) => throw new COMException("読み取り専用", unchecked((int)0x80030005));
-        public void SetSize(long libNewSize) => throw new COMException("読み取り専用", unchecked((int)0x80030005));
-        public void Commit(int grfCommitFlags) { }
-        public void Revert() { }
-        public void LockRegion(long libOffset, long cb, int dwLockType) => throw new COMException("未対応", unchecked((int)0x80030001));
-        public void UnlockRegion(long libOffset, long cb, int dwLockType) => throw new COMException("未対応", unchecked((int)0x80030001));
-        public void Clone(out IStream ppstm) => throw new COMException("未対応", unchecked((int)0x80030001));
     }
 }
 
