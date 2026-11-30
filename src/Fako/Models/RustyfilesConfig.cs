@@ -1159,11 +1159,30 @@ public sealed class RustyfilesTagStore
 
     public string ToJson() => JsonSerializer.Serialize(this, JsonOptions);
 
-    /// <summary>指定パスに付いているタグ定義を返す。</summary>
+    /// <summary>
+    /// 指定パスに一致する item を返す（重複 Key は最初の 1 件を優先）。
+    /// 空パスは「タグの対象外」として一致させない。
+    /// </summary>
+    private RustyfilesTaggedItem? FindItem(string key)
+    {
+        if (key.Length == 0) return null;
+        foreach (var item in Items)
+        {
+            if (item is null) continue;
+            if (string.Equals(TagPath.Key(item.Path), key, StringComparison.Ordinal)) return item;
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// 指定パスに付いているタグ定義を返す。
+    /// パスは <see cref="TagPath.Key"/> で照合するので、大文字小文字・<c>\\?\</c> 接頭辞・
+    /// 末尾の区切りの違いで取りこぼさない。
+    /// </summary>
     public List<RustyfilesTagDef> GetTagsForPath(string path)
     {
-        var item = Items.FirstOrDefault(i => string.Equals(i.Path, path, StringComparison.OrdinalIgnoreCase));
-        if (item is null || item.Tags.Count == 0) return new();
+        var item = FindItem(TagPath.Key(path));
+        if (item is null || item.Tags is not { Count: > 0 }) return new();
         // 読み込み時に id の重複は弾いているが、呼び出し側が直接 Defs を組み立てても落ちないようにする
         var map = Defs.GroupBy(d => d.Id).ToDictionary(g => g.Key, g => g.First());
         var list = new List<RustyfilesTagDef>();
@@ -1174,22 +1193,46 @@ public sealed class RustyfilesTagStore
         return list;
     }
 
-    /// <summary>指定タグ ID が付いているファイルパス一覧を返す。</summary>
-    public List<string> GetPathsForTag(int tagId) =>
-        Items.Where(i => i.Tags.Contains(tagId) && !string.IsNullOrEmpty(i.Path))
-             .Select(i => i.Path)
-             .Distinct(StringComparer.OrdinalIgnoreCase)
-             .ToList();
+    /// <summary>
+    /// 指定タグ ID が付いているファイルパス一覧を返す。
+    /// 同じファイルが表記違いで複数登録されていても 1 件にまとめ、
+    /// 返すのは保存されているパス文字列（ファイル操作にそのまま使える）。
+    /// </summary>
+    public List<string> GetPathsForTag(int tagId)
+    {
+        var paths = new List<string>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var item in Items)
+        {
+            if (item is null || string.IsNullOrEmpty(item.Path)) continue;
+            if (item.Tags is null || !item.Tags.Contains(tagId)) continue;
+            if (seen.Add(TagPath.Key(item.Path))) paths.Add(item.Path);
+        }
+        return paths;
+    }
 
-    /// <summary>指定パスにタグを付与／解除する。</summary>
+    /// <summary>
+    /// 指定パスにタグを付与／解除する。
+    /// 照合は <see cref="TagPath.Key"/> なので、表記が違っても同じファイルとして扱う。
+    /// 新規に追加するときだけ <see cref="TagPath.Canonicalize"/> したパスを保存し、
+    /// 既存 item の Path は書き換えない（他のタグの付け外しで表記が変わらない）。
+    /// </summary>
     public bool SetTag(string path, int tagId, bool assign)
     {
-        var item = Items.FirstOrDefault(i => string.Equals(i.Path, path, StringComparison.OrdinalIgnoreCase));
+        var key = TagPath.Key(path);
+        // 空パスは照合も追加もしない（壊れた item を増やさない）
+        if (key.Length == 0) return false;
+
+        var item = FindItem(key);
         if (assign)
         {
             if (item is null)
             {
-                Items.Add(new RustyfilesTaggedItem { Path = path, Tags = new List<int> { tagId } });
+                Items.Add(new RustyfilesTaggedItem
+                {
+                    Path = TagPath.Canonicalize(path),
+                    Tags = new List<int> { tagId },
+                });
                 return true;
             }
             if (!item.Tags.Contains(tagId))
