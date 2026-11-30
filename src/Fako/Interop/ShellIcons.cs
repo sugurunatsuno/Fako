@@ -66,8 +66,9 @@ internal static class ShellIcons
     private const int BulkIconFetchThreshold = 48;
 
     /// <summary>
-    /// タグ一覧。索引があれば辞書引き 1 回、無ければ公開中のストアを 1 件分だけ引く。
-    /// どちらもファイルごとにストア全件を走査しない。
+    /// タグ一覧。索引を渡されたときは辞書引き 1 回で済む。索引が無いときは公開中のストアを
+    /// 単発呼び出し用にそのまま引くため、1 件ごとにストア全件の線形探索になる
+    /// （一覧のように多数のパスを引くときは索引を作って渡すこと）。
     /// </summary>
     private static IReadOnlyList<RustyfilesTagDef> GetTags(string path, RustyfilesTagIndex? tagsIndex) =>
         tagsIndex is null

@@ -11,9 +11,26 @@ public partial class FenceWindow
     private readonly List<FileSystemWatcher> _watchers = new();
     private FileChangeBatch? _fileChanges;
 
+    /// <summary>
+    /// %APPDATA%\rustyfiles がまだ無いとき、作られたことを検知して監視を張り直すタイマー。
+    /// 起動直後は Rustyfiles が一度もタグを付けていない（＝ディレクトリが無い）ことがあるため、
+    /// 監視開始時に無いだけで「監視しない」と決めると、後から作られても拾えなくなる。
+    /// </summary>
+    private DispatcherTimer? _tagsDirRetry;
+
     internal void SetupWatchers()
     {
+        // 直前に張った監視（と作成待ちのタイマー）は必ず捨ててから張り直す。
+        // 表示モード・詳細列・タブが変わると監視対象も変わるため、呼び出し側は変更のたびに呼ぶ。
         DisposeWatchers();
+
+        bool needsTags = WatcherPolicy.ShouldWatchTags(Config.Mode, Config.View, HasVisibleTagsColumn());
+        if (needsTags && !Directory.Exists(RustyfilesBridge.RoamingDir))
+        {
+            // 監視対象のディレクトリがまだ無い。作られたら張り直す（数秒おきの存在確認だけ）
+            ScheduleTagsDirRetry();
+        }
+
         var directories = WatcherPolicy.Merge(WatchedDirectories());
         if (directories.Count == 0) return;
         bool apps = IsApps;
@@ -112,5 +129,39 @@ public partial class FenceWindow
             _watchers.Clear();
         }
         foreach (var watcher in watchers) watcher.Dispose();
+        StopTagsDirRetry();
+    }
+
+    /// <summary>詳細表示でタグ列を表示しているか（監視の要否に関わるので 1 か所で判定する）。</summary>
+    private bool HasVisibleTagsColumn() =>
+        EffectiveDetailColumns().Any(c => c.Id == DetailColumnId.Tags && c.Visible);
+
+    /// <summary>
+    /// %APPDATA%\rustyfiles が作られるのを待つ。存在確認は数秒に 1 回だけで、見つかったら
+    /// <see cref="SetupWatchers"/> を呼び直して実際の監視を張る（負荷は無視できる範囲）。
+    /// </summary>
+    private void ScheduleTagsDirRetry()
+    {
+        if (_tagsDirRetry is null)
+        {
+            var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
+            timer.Tick += OnTagsDirRetryTick;
+            _tagsDirRetry = timer;
+        }
+        if (!_tagsDirRetry.IsEnabled) _tagsDirRetry.Start();
+    }
+
+    private void StopTagsDirRetry()
+    {
+        if (_tagsDirRetry is { IsEnabled: true }) _tagsDirRetry.Stop();
+    }
+
+    private void OnTagsDirRetryTick(object? sender, EventArgs e)
+    {
+        if (_listingClosed || !Directory.Exists(RustyfilesBridge.RoamingDir)) return;
+        // SetupWatchers がタイマーを止めて、今度はディレクトリ自体を監視する
+        SetupWatchers();
+        RustyfilesBridge.InvalidateTagsCache();
+        Reload();
     }
 }

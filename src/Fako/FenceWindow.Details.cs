@@ -266,8 +266,12 @@ public partial class FenceWindow
         col.Visible = !col.Visible;
         Config.DetailColumns = cols;
         bool needGit = NeedsGitMetadata();
+        // タグ列を出した時点で、隠れていた間のタグ変更を反映する
+        bool needTags = id == DetailColumnId.Tags;
         RebuildDetailsLayout();
-        if (needGit) Reload();
+        // タグ列の表示切り替えで tags.json を見る必要が変わる。
+        SetupWatchers();
+        if (needGit || needTags) Reload();
         App.Current.SaveSoon();
     }
 
@@ -277,6 +281,7 @@ public partial class FenceWindow
         if (dlg.ShowDialog() != true) return;
         Config.DetailColumns = dlg.Result;
         RebuildDetailsLayout();
+        SetupWatchers();
         Reload();
         App.Current.SaveSoon();
     }
@@ -286,6 +291,7 @@ public partial class FenceWindow
         RustyfilesBridge.InvalidateSettingsCache();
         Config.DetailColumns = DetailColumnConfig.FromRustyfiles(RustyfilesBridge.LoadSettings().Columns);
         RebuildDetailsLayout();
+        SetupWatchers();
         Reload();
         App.Current.SaveSoon();
     }

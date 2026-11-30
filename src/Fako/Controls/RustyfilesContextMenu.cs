@@ -27,7 +27,12 @@ internal static class RustyfilesContextMenu
         Action? RemoveFromFence,
         string? RemoveFromFenceLabel,
         Action ShowClassicShellMenu,
-        Action RefreshAfterChange);
+        Action RefreshAfterChange,
+        /// <summary>
+        /// タグの付与・解除（path, tagId, assign）。書き込み（ディスク I/O）は UI スレッドの外で
+        /// 行う必要があるため、メニューは同期実行せず必ず呼び出し側へ渡す。
+        /// </summary>
+        Action<IReadOnlyList<string>, int, bool> ApplyTag);
 
     public static ContextMenu Build(List<FenceItem> items, Callbacks cb)
     {
@@ -108,7 +113,7 @@ internal static class RustyfilesContextMenu
         if (menuCfg.Tags && realPaths.Count > 0)
         {
             menu.Items.Add(CreateSeparator(palette));
-            menu.Items.Add(BuildTagsSubmenu(realPaths, cb.RefreshAfterChange, palette));
+            menu.Items.Add(BuildTagsSubmenu(realPaths, cb.ApplyTag, palette));
         }
 
         // 名前の変更 / 削除 / フェンスから外す
@@ -337,7 +342,10 @@ internal static class RustyfilesContextMenu
         };
     }
 
-    private static MenuItem BuildTagsSubmenu(List<string> paths, Action refreshAfterChange, MenuPalette palette)
+    private static MenuItem BuildTagsSubmenu(
+        List<string> paths,
+        Action<IReadOnlyList<string>, int, bool> applyTag,
+        MenuPalette palette)
     {
         var sub = new MenuItem { Header = "タグ (Rustyfiles)", Style = palette.ItemStyle };
         var store = RustyfilesBridge.LoadTags();
@@ -377,11 +385,9 @@ internal static class RustyfilesContextMenu
             };
             mi.Click += (_, _) =>
             {
-                if (RustyfilesBridge.ToggleTag(paths, tagId, !assigned))
-                {
-                    App.Current.NotifyTagsChanged();
-                    refreshAfterChange();
-                }
+                // 書き込みは呼び出し側（フェンス）が UI スレッド外で行う。
+                // ここで同期に書くと、tags.json の Flush と再試行待ちの間メニューが固まる。
+                applyTag(paths, tagId, !assigned);
             };
             sub.Items.Add(mi);
         }

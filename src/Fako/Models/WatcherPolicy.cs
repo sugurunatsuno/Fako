@@ -57,6 +57,17 @@ internal static class WatcherPolicy
     }
 
     /// <summary>
+    /// Rustyfiles の置き場所（tags.json）を監視する必要があるか。監視の要否は「表示のしかた」で
+    /// 変わるので、監視を張る時点の設定ではなく、この純粋な規則で決める。
+    /// <list type="bullet">
+    /// <item>タグフェンス（<see cref="FenceMode.Tag"/>）は常に必要。</item>
+    /// <item>それ以外は詳細表示でタグ列を表示しているときだけ必要（タグが変われば列の内容が変わる）。</item>
+    /// </list>
+    /// </summary>
+    internal static bool ShouldWatchTags(FenceMode mode, FenceView view, bool tagsColumnVisible) =>
+        mode == FenceMode.Tag || (view == FenceView.Details && tagsColumnVisible);
+
+    /// <summary>
     /// 同じディレクトリの監視指定を 1 つにまとめる（大文字小文字は区別しない）。
     /// 同じディレクトリが通常監視と絞り込み監視の両方で挙がったときは通常監視を優先する
     /// （ユーザーがそのフォルダーをポータルとして指定しているなら、中身の変化は全部見たい）。

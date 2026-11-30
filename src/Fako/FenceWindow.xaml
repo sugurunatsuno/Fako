@@ -297,6 +297,10 @@
                         <TextBlock x:Name="RemoteStatus" DockPanel.Dock="Bottom" Visibility="Collapsed" Margin="8,2,8,4"
                                    Style="{StaticResource SubText}" />
 
+                        <!-- タグフェンス: 接続できず一覧から隠した項目があるときの状態 -->
+                        <TextBlock x:Name="TagStatus" DockPanel.Dock="Bottom" Visibility="Collapsed" Margin="8,2,8,4"
+                                   Style="{StaticResource SubText}" />
+
                         <Border x:Name="DetailsHeader" DockPanel.Dock="Top" Visibility="Collapsed" Height="22"
                                 Margin="10,2,16,0" BorderBrush="#33FFFFFF" BorderThickness="0,0,0,1"
                                 PreviewMouseRightButtonUp="OnDetailsHeaderRightClick">

@@ -1,18 +1,63 @@
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Threading;
 using Fako.Interop;
 using Fako.Models;
 
 namespace Fako;
 
 /// <summary>
-/// Rustyfiles タグフェンス（<see cref="FenceMode.Tag"/>）のメニュー。
+/// Rustyfiles タグフェンス（<see cref="FenceMode.Tag"/>）の操作。
+/// タグの付与・解除は tags.json への書き込み（一時ファイル・Flush・再試行）を伴うため、
+/// すべて UI スレッドの外で行い、結果だけを Dispatcher で反映する。
 /// 一覧は実体が見つからない項目を隠すだけで tags.json には触らないので、
-/// 残ったエントリをユーザーの確認のもとで片付ける入口をここに置く。
+/// 残ったエントリをユーザーの確認のもとで片付ける入口もここに置く。
 /// </summary>
 public partial class FenceWindow
 {
+    private TagWriteCoordinator? _tagWrites;
+
+    /// <summary>「存在しない項目のタグを整理」の実行中フラグ（確認ダイアログを含めて二重に始めない）。</summary>
+    private bool _tagCleanupBusy;
+
     private bool IsTag => Config.Mode == FenceMode.Tag;
+
+    /// <summary>
+    /// このフェンスのタグ書き込み。UI スレッドを止めず、同じフェンスで二重に走らせない
+    /// （実行中の操作は見送る）。失敗時は読み直しと通知をコーディネーターが行う。
+    /// </summary>
+    private TagWriteCoordinator TagWrites => _tagWrites ??= new TagWriteCoordinator(
+        post: action => Dispatcher.BeginInvoke(DispatcherPriority.Background, action),
+        reload: () => App.Current.NotifyTagsChanged(),
+        notify: message => App.Current.ShowBalloon("Fako", message));
+
+    /// <summary>
+    /// タグの付与・解除を UI スレッド外で実行する。
+    /// <paramref name="invalidateIcons"/> はメニュー経由の操作向け（アイコンを読み直し、
+    /// <see cref="App.NotifyTagsChanged"/> が読み直さないフェンスも更新する）。
+    /// </summary>
+    private void WriteTag(IReadOnlyList<string> paths, int tagId, bool assign, bool invalidateIcons = false)
+    {
+        if (paths.Count == 0) return;
+        bool started = TagWrites.TryWrite(
+            () => RustyfilesBridge.ToggleTagWithOutcome(paths, tagId, assign),
+            after: outcome =>
+            {
+                // Saved 以外は何もしない。Unchanged は無通知、Conflict / Failed は
+                // コーディネーターが読み直しと通知を済ませている。
+                if (outcome is not TagsUpdateOutcome.Saved) return;
+                App.Current.NotifyTagsChanged();
+                if (!invalidateIcons) return;
+                ShellIcons.Invalidate(paths);
+                if (!TagsAlreadyReloadedByNotification()) Reload();
+            });
+        if (!started)
+            Log.Info($"tag write: 実行中のため見送りました（{paths.Count} 件、tagId={tagId}、assign={assign}）");
+    }
+
+    /// <summary><see cref="App.NotifyTagsChanged"/> がこのフェンスを読み直すか。</summary>
+    private bool TagsAlreadyReloadedByNotification() =>
+        Config.Mode == FenceMode.Tag || Config.View == FenceView.Details;
 
     /// <summary>何もない所の右クリックメニューに入れる、タグフェンス用の項目。</summary>
     private void AddTagFenceMenuItems(ContextMenu m)
@@ -24,66 +69,96 @@ public partial class FenceWindow
     }
 
     /// <summary>
-    /// 実体が見つからないタグ付き項目から、このフェンスのタグだけを外す。
+    /// 実体が見つからない（＝不在を確認できた）タグ付き項目から、このフェンスのタグだけを外す。
     /// 削除・移動したファイルのパスは tags.json に残り続ける（勝手には消さない方針）ため、
     /// 溜まったエントリをユーザーの操作で片付ける。ファイルそのものには触らない。
+    /// <para>
+    /// 接続できない・アクセスできない項目（<see cref="TagPathStatus.Unknown"/>）は対象にしない。
+    /// 見えていないだけで実在する可能性があり、外すとタグ付与情報が失われるため。
+    /// </para>
     /// </summary>
     private async Task CleanupMissingTaggedItemsAsync()
     {
         if (Config.TagId is not int tagId) return;
+        if (_tagCleanupBusy)
+        {
+            Log.Info("tag cleanup: 実行中のため見送りました");
+            return;
+        }
+
+        _tagCleanupBusy = true;
+        bool writeStarted = false;
         try
         {
-            // 実在の判定は一覧の列挙と同じく背景スレッドで行う。
-            var missing = await Task.Run(() => TagFenceFilter.Missing(
-                RustyfilesBridge.LoadTagsSnapshot().GetPathsForTag(tagId),
-                TagFenceFilter.Exists)).ConfigureAwait(true);
-
-            if (missing.Count == 0)
+            // 1. 候補の抽出（不在を確認できたものだけ）。tags.json の読み込みもファイルシステムへの
+            //    問い合わせも UI スレッドの外で行い、tags.json のロック（Gate）は取らない。
+            var listing = await Task.Run(() =>
             {
-                MessageBox.Show("実体が見つからない項目はありません。", "Fako",
-                    MessageBoxButton.OK, MessageBoxImage.Information);
+                var tagged = RustyfilesBridge.LoadTagsSnapshot().GetPathsForTag(tagId);
+                return TagFenceFilter.Filter(tagged, TagFenceFilter.Probe);
+            }).ConfigureAwait(true);
+
+            if (listing.Missing.Count == 0)
+            {
+                MessageBox.Show(
+                    listing.Unknown > 0
+                        ? "実体が見つからない項目はありません。\n" +
+                          $"接続できない項目が {listing.Unknown} 件あります（存在しないと確認できないため、タグは外しません）。"
+                        : "実体が見つからない項目はありません。",
+                    "Fako", MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
 
             var tagName = string.IsNullOrEmpty(Config.TagName) ? "" : $"「{Config.TagName}」";
             var answer = MessageBox.Show(
-                $"実体が見つからない項目 {missing.Count} 件から、タグ{tagName}を外します。\n" +
+                $"実体が見つからない項目 {listing.Missing.Count} 件から、タグ{tagName}を外します。\n" +
                 "ファイルそのものは削除しません。よろしいですか？",
                 "Fako", MessageBoxButton.OKCancel, MessageBoxImage.Question);
             if (answer != MessageBoxResult.OK) return;
 
-            // ロック内で最新の tags.json を読み直してから外す（確認の間に Rustyfiles が付けたタグを
-            // 打ち消さない）。公開中のストア（一覧の列挙が読んでいる）は書き換えない。
-            int removed = 0;
-            bool saved = await Task.Run(() => RustyfilesBridge.UpdateTags(store =>
+            // 2. 確認の間に状況が変わっている可能性があるので、保存直前に再判定する。
+            //    戻ってきた（Present）・切断された（Unknown）ものは対象から外れる。
+            var confirmed = await Task.Run(
+                () => TagCleanupPlanner.SelectTargets(listing.Missing, TagFenceFilter.Probe)).ConfigureAwait(true);
+            if (confirmed.Count == 0)
             {
-                int count = 0;
-                foreach (var path in missing)
-                {
-                    if (store.SetTag(path, tagId, false)) count++;
-                }
-                removed = count;
-                return count > 0;
-            })).ConfigureAwait(true);
-
-            if (!saved)
-            {
-                // 読めない・壊れている・書き込めない tags.json は 1 バイトも変えていない
                 MessageBox.Show(
-                    "Rustyfiles の tags.json を更新できませんでした。既存のタグを消さないよう、書き込みを中止しました。",
-                    "Fako", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    "対象はなくなりました（ファイルが見つかったか、接続できなくなりました）。",
+                    "Fako", MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
 
-            Log.Info($"tag cleanup: {removed} 件からタグを外しました（tagId={tagId}）");
-            // タグが変わったので、タグフェンスと詳細表示のタグ列を作り直す（この一覧も読み直される）。
-            if (removed > 0) App.Current.NotifyTagsChanged();
+            // 3. 保存は最後。ロックの中ではファイルシステムへ問い合わせず、最新の tags.json を
+            //    読み直して「実際にそのタグが付いている」ものだけを外す（lost update を避ける）。
+            int removed = 0;
+            writeStarted = TagWrites.TryWrite(
+                () => RustyfilesBridge.UpdateTagsWithOutcome(store =>
+                {
+                    removed = TagCleanupPlanner.RemoveTag(store, confirmed, tagId);
+                    return removed > 0;
+                }),
+                after: outcome =>
+                {
+                    _tagCleanupBusy = false;
+                    if (outcome is not TagsUpdateOutcome.Saved) return;
+                    Log.Info($"tag cleanup: {removed} 件からタグを外しました（tagId={tagId}）");
+                });
+            if (!writeStarted)
+            {
+                Log.Info("tag cleanup: タグ操作が実行中のため見送りました");
+                return;
+            }
         }
         catch (Exception ex)
         {
             Log.Error("タグを整理できません", ex);
             MessageBox.Show($"タグを整理できませんでした。\n\n{ex.Message}", "Fako",
                 MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        finally
+        {
+            // 非同期の保存が走っている間は実行中フラグを保つ（完了時に after が解除する）。
+            if (!writeStarted) _tagCleanupBusy = false;
         }
     }
 }
