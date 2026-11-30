@@ -34,13 +34,21 @@ internal static class ShellIcons
     private static long ImageWeight(ImageSource? icon) => icon is BitmapSource b
         ? Math.Max(1, (long)b.PixelWidth * b.PixelHeight * 4) : 1;
 
-    public static FenceItem CreateItem(string path, int iconPx, bool includeGit = false, bool includeGitCommit = false)
+    /// <summary>1 件分の項目（表示名・アイコン・タグ・Git 状態）を作る。</summary>
+    /// <param name="tagsSnapshot">
+    /// 呼び出し側が 1 回だけ取ったタグストアの複製。同じ塊で何件も作るときに渡すと、
+    /// ファイルごとの読み出しを省きつつ、UI スレッドのタグ変更と切り離せる
+    /// （省略時は公開中のストアを都度読む）。
+    /// </param>
+    public static FenceItem CreateItem(
+        string path, int iconPx, bool includeGit = false, bool includeGitCommit = false,
+        RustyfilesTagStore? tagsSnapshot = null)
     {
         var iconGeneration = IconCache.Generation;
         var meta = GetMeta(path);
         var icon = GetIcon(path, iconPx, meta.Exists, iconGeneration);
         var tags = (!FolderListing.IsShellItem(path) && !FolderListing.IsAppItem(path))
-            ? RustyfilesBridge.GetTagsForPath(path)
+            ? RustyfilesBridge.GetTagsForPath(path, tagsSnapshot)
             : (IReadOnlyList<RustyfilesTagDef>)Array.Empty<RustyfilesTagDef>();
         var git = includeGit && meta.Exists ? GitStatusReader.GetInfo(path, includeGitCommit) : default;
         return new FenceItem(

@@ -84,7 +84,8 @@ public partial class TagPickerWindow : Window
         var name = NewTagNameBox.Text.Trim();
         if (name.Length == 0) return;
 
-        var store = RustyfilesBridge.LoadTags();
+        // 公開中のストアは一覧の列挙（背景スレッド）と共有されているので、複製を変更してから保存する
+        var store = RustyfilesBridge.LoadTagsSnapshot();
         var existing = store.Defs.FirstOrDefault(d => string.Equals(d.Name, name, StringComparison.OrdinalIgnoreCase));
         if (existing is not null)
         {
@@ -96,7 +97,7 @@ public partial class TagPickerWindow : Window
         var created = store.AddTagDef(name, color);
         if (!RustyfilesBridge.SaveTags(store))
         {
-            // 書き込めなかった（読み取り専用・権限なし等）。メモリ上の追加も取り消して状態を戻す
+            // 書き込めなかった（読み取り専用・権限なし等）。変更した複製は捨て、公開中のストアはそのまま
             NewTagNameBox.Text = "";
             LoadTags(null);
             MessageBox.Show(this,
