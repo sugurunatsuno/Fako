@@ -242,6 +242,8 @@ public partial class FenceWindow : Window
         if (Config.View == view) return;
         Config.View = view;
         ApplyView();
+        // 表示モードで監視対象が変わる（詳細表示にしたらタグ列の有無で tags.json を見る）。
+        SetupWatchers();
         Reload();
         App.Current.SaveSoon();
     }
@@ -961,14 +963,12 @@ public partial class FenceWindow : Window
             FenceMode.Unsorted => new[] { (FolderListing.UserDesktop, false), (FolderListing.CommonDesktop, false) },
             FenceMode.Recent => FolderListing.RecentRoots().Select(dir => (dir, false)),
             FenceMode.Apps => FolderListing.StartMenuProgramRoots().Select(dir => (dir, false)),
-            FenceMode.Tag => Directory.Exists(RustyfilesBridge.RoamingDir)
-                ? new[] { (RustyfilesBridge.RoamingDir, true) }
-                : Array.Empty<(string, bool)>(),
             _ => Array.Empty<(string, bool)>(),
         };
-        if (Config.Mode != FenceMode.Tag && Config.View == FenceView.Details
-            && Directory.Exists(RustyfilesBridge.RoamingDir)
-            && EffectiveDetailColumns().Any(c => c.Id == DetailColumnId.Tags && c.Visible))
+        // 監視の要否は「タグフェンスか」「詳細表示でタグ列を出しているか」で決まる（純粋な規則）。
+        // ディレクトリがまだ無い場合は SetupWatchers が作成待ちのタイマーを張る。
+        if (WatcherPolicy.ShouldWatchTags(Config.Mode, Config.View, HasVisibleTagsColumn())
+            && Directory.Exists(RustyfilesBridge.RoamingDir))
         {
             return dirs.Append((RustyfilesBridge.RoamingDir, true));
         }
@@ -990,8 +990,8 @@ public partial class FenceWindow : Window
         {
             var tagPaths = ItemsList.SelectedItems.Cast<FenceItem>().Select(i => i.Path).ToList();
             if (tagPaths.Count == 0) return;
-            if (RustyfilesBridge.ToggleTag(tagPaths, tagId, assign: false))
-                App.Current.NotifyTagsChanged();
+            // ディスクへの書き込みは UI スレッドの外で行い、結果は Dispatcher で反映する。
+            WriteTag(tagPaths, tagId, assign: false);
             return;
         }
         if (Config.Mode != FenceMode.Shortcuts) return;
@@ -1736,8 +1736,8 @@ public partial class FenceWindow : Window
         if (Config.Mode == FenceMode.Tag && Config.TagId is int tagId)
         {
             var realPaths = paths.Where(p => !FolderListing.IsShellItem(p) && !FolderListing.IsAppItem(p)).ToList();
-            if (realPaths.Count > 0 && RustyfilesBridge.ToggleTag(realPaths, tagId, assign: true))
-                App.Current.NotifyTagsChanged();
+            // ディスクへの書き込みは UI スレッドの外で行う（ドロップ直後の操作を止めない）。
+            WriteTag(realPaths, tagId, assign: true);
             return;
         }
 
@@ -1900,7 +1900,10 @@ public partial class FenceWindow : Window
                 {
                     ShellIcons.Invalidate(items.Select(i => i.Path));
                     Reload();
-                }));
+                },
+                // メニューからのタグ操作も UI スレッド外で実行する（このフェンスの実行中フラグを共有する）。
+                ApplyTag: (tagPaths, tagId, assign) =>
+                    WriteTag(tagPaths, tagId, assign, invalidateIcons: true)));
             OpenWpfMenu(rfMenu);
             return;
         }

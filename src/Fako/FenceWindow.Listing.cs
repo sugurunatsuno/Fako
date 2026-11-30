@@ -25,6 +25,8 @@ public partial class FenceWindow
     private bool _portalMissing;
     /// <summary>直前に一覧から隠した「実体が見つからないタグ付き項目」の件数（ログの抑制用。-1 = 未計測）。</summary>
     private int _tagHidden = -1;
+    /// <summary>直前に一覧から隠した「接続できず実在を確認できないタグ付き項目」の件数（-1 = 未計測）。</summary>
+    private int _tagUnreachable = -1;
     private VirtualizingWrapPanel? _itemsPanel;
     private IconLoadState? _iconLoad;
 
@@ -85,20 +87,26 @@ public partial class FenceWindow
             var manual = Config.Items.ToList();
             var fenced = mode == FenceMode.Unsorted ? App.Current.AllShortcutPaths() : null;
 
-            var (paths, portalMissing, tagHidden) = await Task.Run(
+            var (paths, portalMissing, tagHidden, tagUnreachable) = await Task.Run(
                 () => EnumerateLocal(mode, portalPath, recentHours, tagId, manual, fenced), ct).ConfigureAwait(true);
             if (IsStale(cts, pageId)) return;
 
             _portalMissing = portalMissing;
 
-            // 実体が見つからないタグ付き項目を隠した件数は、変わったときだけ書く
+            // 一覧から隠した件数は、変わったときだけ書く
             // （同じフェンスを何度も読み直すたびにログが伸びないように）。
-            if (tagHidden != _tagHidden)
+            if (tagHidden != _tagHidden || tagUnreachable != _tagUnreachable)
             {
                 _tagHidden = tagHidden;
-                if (tagHidden > 0)
-                    Log.Info($"tag fence: 実体が見つからない {tagHidden} 件を一覧から隠しました（tagId={tagId}、tags.json は変更していません）");
+                _tagUnreachable = tagUnreachable;
+                if (tagHidden > 0 || tagUnreachable > 0)
+                {
+                    Log.Info(
+                        $"tag fence: 実体が見つからない {tagHidden} 件と、接続できず確認できない {tagUnreachable} 件を" +
+                        $"一覧から隠しました（tagId={tagId}、tags.json は変更していません）");
+                }
             }
+            ApplyTagStatus(tagUnreachable);
 
             // タグ照合の索引は一覧 1 回につき 1 個だけ作る。パスの正規化をここでまとめて済ませるので、
             // 各チャンクの CreateItem は辞書引き 1 回になり、ファイルごとのストア全件走査が起きない。
@@ -152,33 +160,52 @@ public partial class FenceWindow
 
     /// <summary>
     /// 一覧の内容を作る（UI スレッド以外で動く）。
-    /// <c>TagHidden</c> は、実体が見つからないタグ付き項目を隠した件数（タグフェンス以外は 0）。
+    /// <c>TagHidden</c> は実体が見つからないタグ付き項目を隠した件数、
+    /// <c>TagUnreachable</c> は接続できず実在を確認できなかった件数（タグフェンス以外は 0）。
     /// </summary>
-    private static (List<string> Paths, bool PortalMissing, int TagHidden) EnumerateLocal(
+    private static (List<string> Paths, bool PortalMissing, int TagHidden, int TagUnreachable) EnumerateLocal(
         FenceMode mode, string? portalPath, int recentHours, int? tagId, List<string> manual, HashSet<string>? fenced)
     {
         switch (mode)
         {
             case FenceMode.Portal:
                 bool missing = string.IsNullOrEmpty(portalPath) || !Directory.Exists(portalPath);
-                return (FolderListing.List(portalPath).ToList(), missing, 0);
+                return (FolderListing.List(portalPath).ToList(), missing, 0, 0);
             case FenceMode.Unsorted:
-                return (UnsortedPaths(fenced ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase)).ToList(), false, 0);
+                return (UnsortedPaths(fenced ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase)).ToList(), false, 0, 0);
             case FenceMode.Recent:
-                return (FolderListing.RecentFiles(recentHours, 100).ToList(), false, 0);
+                return (FolderListing.RecentFiles(recentHours, 100).ToList(), false, 0, 0);
             case FenceMode.Tag:
-                if (tagId is not int id) return (new List<string>(), false, 0);
+                if (tagId is not int id) return (new List<string>(), false, 0, 0);
                 // この処理は Task.Run（UI スレッド外）で動く。公開中のストアは UI スレッドの
-                // ToggleTag / タグ作成が差し替えるため、列挙には独立した複製を使う。
+                // タグ操作が差し替えるため、列挙には独立した複製を使う。
                 var store = RustyfilesBridge.LoadTagsSnapshot();
                 // 削除・移動済みのパスは表示しない（tags.json のエントリは消さない）。
-                // 実在の問い合わせはこの背景スレッド上でだけ行う。
-                var visible = TagFenceFilter.Visible(store.GetPathsForTag(id), TagFenceFilter.Exists, out int hidden);
+                // 実在の問い合わせはこの背景スレッド上でだけ行う。接続できない項目（Unknown）は
+                // 「無い」ではないので隠すが、件数は返して呼び出し側が状態表示できるようにする。
+                var listing = TagFenceFilter.Filter(store.GetPathsForTag(id), TagFenceFilter.Probe);
                 // 呼び出し側はチャンク分割に List を使うので、ここで 1 回だけ詰め替える。
-                return (visible.ToList(), false, hidden);
+                // 不在（Missing）と判断できない（Unknown）は別々に返し、ログ・件数表示で混ぜない。
+                return (listing.Visible.ToList(), false, listing.Missing.Count, listing.Unknown);
             default:
-                return (manual, false, 0);
+                return (manual, false, 0, 0);
         }
+    }
+
+    /// <summary>
+    /// タグフェンスで「接続できず隠した項目」があるとき、フェンス内の状態表示に件数を出す。
+    /// 一覧が空でなくても見えるよう、空表示（EmptyHint）ではなく専用の 1 行を使う。
+    /// </summary>
+    private void ApplyTagStatus(int unreachable)
+    {
+        if (Config.Mode != FenceMode.Tag || unreachable <= 0)
+        {
+            if (TagStatus.Visibility != Visibility.Collapsed) TagStatus.Visibility = Visibility.Collapsed;
+            if (TagStatus.Text.Length > 0) TagStatus.Text = "";
+            return;
+        }
+        TagStatus.Text = $"接続できない項目が {unreachable} 件あります（一覧から隠しています）";
+        TagStatus.Visibility = Visibility.Visible;
     }
 
     /// <summary>表示中のページのままか、読み込みが打ち切られていないか。</summary>

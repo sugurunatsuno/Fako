@@ -150,6 +150,53 @@ public sealed class WatcherPolicyTests
     }
 
     // ------------------------------------------------------------------
+    // ShouldWatchTags: tags.json を見る必要があるか（表示のしかたで変わる）
+    // ------------------------------------------------------------------
+
+    [Theory]
+    [InlineData(FenceMode.Tag, FenceView.Medium, false)]
+    [InlineData(FenceMode.Tag, FenceView.Details, false)]
+    [InlineData(FenceMode.Tag, FenceView.List, true)]
+    public void ShouldWatchTags_TagFenceAlwaysWatches(FenceMode mode, FenceView view, bool tagsColumnVisible) =>
+        Assert.True(WatcherPolicy.ShouldWatchTags(mode, view, tagsColumnVisible));
+
+    [Theory]
+    [InlineData(FenceView.ExtraLarge)]
+    [InlineData(FenceView.Large)]
+    [InlineData(FenceView.Medium)]
+    [InlineData(FenceView.Small)]
+    [InlineData(FenceView.List)]
+    [InlineData(FenceView.Tiles)]
+    public void ShouldWatchTags_OtherViewsWithoutTagsColumnDoNotWatch(FenceView view)
+    {
+        // タグを見せる場所が無いので、tags.json の変更を拾う必要はない
+        Assert.False(WatcherPolicy.ShouldWatchTags(FenceMode.Shortcuts, view, tagsColumnVisible: false));
+        Assert.False(WatcherPolicy.ShouldWatchTags(FenceMode.Portal, view, tagsColumnVisible: false));
+        // タグフェンスは表示のしかたによらず必要
+        Assert.True(WatcherPolicy.ShouldWatchTags(FenceMode.Tag, view, tagsColumnVisible: false));
+    }
+
+    [Fact]
+    public void ShouldWatchTags_DetailsWithTagsColumnWatches()
+    {
+        // 詳細表示に切り替えた／タグ列を表示した時点で監視を張り直す必要がある
+        Assert.True(WatcherPolicy.ShouldWatchTags(FenceMode.Shortcuts, FenceView.Details, tagsColumnVisible: true));
+        Assert.True(WatcherPolicy.ShouldWatchTags(FenceMode.Portal, FenceView.Details, tagsColumnVisible: true));
+        Assert.True(WatcherPolicy.ShouldWatchTags(FenceMode.Unsorted, FenceView.Details, tagsColumnVisible: true));
+    }
+
+    [Fact]
+    public void ShouldWatchTags_DetailsWithoutTagsColumnDoesNotWatch() =>
+        Assert.False(WatcherPolicy.ShouldWatchTags(FenceMode.Shortcuts, FenceView.Details, tagsColumnVisible: false));
+
+    [Fact]
+    public void ShouldWatchTags_TagsColumnOutsideDetailsIsIgnoredForNonTagFences()
+    {
+        // タグ列は詳細表示でしか出ないので、他の表示で「列が表示」と言われても監視しない
+        Assert.False(WatcherPolicy.ShouldWatchTags(FenceMode.Shortcuts, FenceView.Medium, tagsColumnVisible: true));
+    }
+
+    // ------------------------------------------------------------------
     // Merge: ディレクトリと種別のまとめ
     // ------------------------------------------------------------------
 
