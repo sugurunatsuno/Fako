@@ -88,6 +88,7 @@ public partial class TagPickerWindow : Window
         // 追加するので、別ウィンドウや Rustyfiles が同時に増やしたタグ（定義・付与）を打ち消さない。
         // 公開中のストア（一覧の列挙が読んでいる）は書き換えない。
         int? existingId = null;
+        bool noIdLeft = false;
         bool saved = RustyfilesBridge.UpdateTags<RustyfilesTagDef?>(
             store =>
             {
@@ -100,9 +101,27 @@ public partial class TagPickerWindow : Window
                     return (false, null);
                 }
                 var color = Palette[store.Defs.Count % Palette.Length];
-                return (true, store.AddTagDef(name, color));
+                var added = store.AddTagDef(name, color);
+                if (added is null)
+                {
+                    // 既存の最大 id が int.MaxValue に達していて、壊れていない id を作れない
+                    noIdLeft = true;
+                    return (false, null);
+                }
+                return (true, added);
             },
             out var created);
+
+        if (noIdLeft)
+        {
+            // 壊れた id（負値）を書き込むより、作成できないことを伝える
+            NewTagNameBox.Text = "";
+            LoadTags(null);
+            MessageBox.Show(this,
+                "タグ ID の上限に達しているため、これ以上タグを作成できません。",
+                "タグを作成できません", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
 
         if (!saved)
         {

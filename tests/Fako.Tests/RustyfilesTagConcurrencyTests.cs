@@ -81,7 +81,7 @@ public sealed class RustyfilesTagConcurrencyTests
     public void Clone_CopiesDefsItemsAndTagsDeeply()
     {
         var origin = new RustyfilesTagStore();
-        var red = origin.AddTagDef("赤", "#EF4444");
+        var red = origin.AddTagDef("赤", "#EF4444")!;
         origin.Items.Add(new RustyfilesTaggedItem { Path = FileA, Tags = new List<int> { red.Id } });
 
         var copy = origin.Clone();
@@ -308,7 +308,7 @@ public sealed class RustyfilesTagConcurrencyTests
             {
                 // TagPickerWindow.OnAddNewTag と同じ手順（複製を変更 → 保存失敗 → 変更は捨てる）
                 var snapshot = RustyfilesBridge.LoadTagsSnapshot();
-                var created = snapshot.AddTagDef("青", "#3B82F6");
+                var created = snapshot.AddTagDef("青", "#3B82F6")!;
                 Assert.Equal(2, created.Id);
                 Assert.False(RustyfilesBridge.SaveTags(snapshot));
 
