@@ -645,8 +645,34 @@ public sealed class FenceItem
         }
     }
 
-    public string ModifiedText => Modified?.ToString("yyyy/MM/dd HH:mm") ?? "";
-    public string CreatedText => Created?.ToString("yyyy/MM/dd HH:mm") ?? "";
+    /// <summary>
+    /// 日時（更新・作成）の表示書式。Rustyfiles 連携が有効なときは Rustyfiles の <c>date_format</c> に追従し、
+    /// 無効なときは Fako 既定の書式を使う（<see cref="RustyfilesDateFormat"/> を参照）。
+    /// </summary>
+    private static string DateTimePattern
+    {
+        get
+        {
+            if (App.Current?.Config.SyncRustyfilesAppearance != true)
+                return RustyfilesDateFormat.Application;
+
+            // 項目ごとに（＝行ごとに）settings.toml を読み直さないよう、解決結果を設定インスタンス単位で使い回す。
+            // RustyfilesBridge 側でファイルを読み直すのは更新日時が変わったときだけなので、ふつうはここで止まる。
+            var settings = Interop.RustyfilesBridge.LoadSettings();
+            var cache = _dateTimePatternCache;
+            if (cache is null || !ReferenceEquals(cache.Settings, settings))
+                _dateTimePatternCache = cache = new DateTimePatternCache(settings, RustyfilesDateFormat.Format(settings.DateFormat));
+            return cache.Pattern;
+        }
+    }
+
+    /// <summary>解決済みの日時書式（参照の差し替えだけで更新し、中途半端な状態を見せない）。</summary>
+    private sealed record DateTimePatternCache(RustyfilesSettings Settings, string Pattern);
+
+    private static DateTimePatternCache? _dateTimePatternCache;
+
+    public string ModifiedText => Modified?.ToString(DateTimePattern) ?? "";
+    public string CreatedText => Created?.ToString(DateTimePattern) ?? "";
     public string TagsText => Tags.Count == 0 ? "" : string.Join(", ", Tags.Select(t => t.Name));
     public bool HasTags => Tags.Count > 0;
 

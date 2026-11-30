@@ -225,19 +225,25 @@ public sealed class RustyfilesMenuSettings
     public bool Terminal { get; set; } = true;
 }
 
-/// <summary>Rustyfiles の settings.toml から読み取る主要設定。</summary>
+/// <summary>
+/// Rustyfiles の settings.toml から読み取る主要設定。
+/// <para>
+/// 隠しファイル系（<c>show_hidden</c> / <c>show_dot_files</c> / <c>show_system_files</c>）と
+/// <c>backdrop</c>、<c>row_selection_box</c> は意図的に読み取らない（再追加しないこと）。
+/// Fako は隠しファイルの表示をエクスプローラーの表示設定に合わせており、Rustyfiles 側の値で上書きすると
+/// 「見えていたファイルが急に消える」事故になる。<c>backdrop</c>（Mica）はフェンスが独自の背景色と
+/// 不透明度で描くため適用先が無い。<c>row_selection_box</c> は、Fako の項目の外枠が
+/// アイコン表示ではタイル幅、一覧・詳細表示では行幅に一致しており（＝どちらの見た目も既に成立している）、
+/// 切り替えても差が出ないため読み取らない。
+/// </para>
+/// </summary>
 public sealed class RustyfilesSettings
 {
     public string Theme { get; set; } = "system";
     public string AccentColor { get; set; } = "";
-    public string Backdrop { get; set; } = "mica";
     public double BackgroundOpacity { get; set; } = 0.2;
     public bool CompactItems { get; set; }
-    public bool RowSelectionBox { get; set; } = true;
     public bool ShowExtensions { get; set; } = true;
-    public bool ShowHidden { get; set; }
-    public bool ShowDotFiles { get; set; } = true;
-    public bool ShowSystemFiles { get; set; }
     public bool FoldersFirst { get; set; } = true;
     public bool FilesFirst { get; set; }
     public bool BinaryPrefixes { get; set; }
@@ -302,16 +308,11 @@ public sealed class RustyfilesSettings
                 {
                     case "theme": s.Theme = ParseString(raw); return true;
                     case "accent_color": s.AccentColor = ParseString(raw); return true;
-                    case "backdrop": s.Backdrop = ParseString(raw); return true;
                     case "background_opacity":
                         if (ParseDouble(raw, out var op)) s.BackgroundOpacity = Math.Clamp(op, 0, 1);
                         return true;
                     case "compact_items": if (ParseBool(raw, out var ci)) s.CompactItems = ci; return true;
-                    case "row_selection_box": if (ParseBool(raw, out var rsb)) s.RowSelectionBox = rsb; return true;
                     case "show_extensions": if (ParseBool(raw, out var se)) s.ShowExtensions = se; return true;
-                    case "show_hidden": if (ParseBool(raw, out var sh)) s.ShowHidden = sh; return true;
-                    case "show_dot_files": if (ParseBool(raw, out var sdf)) s.ShowDotFiles = sdf; return true;
-                    case "show_system_files": if (ParseBool(raw, out var ssf)) s.ShowSystemFiles = ssf; return true;
                     case "folders_first": if (ParseBool(raw, out var ff)) s.FoldersFirst = ff; return true;
                     case "files_first": if (ParseBool(raw, out var fif)) s.FilesFirst = fif; return true;
                     case "binary_prefixes": if (ParseBool(raw, out var bp)) s.BinaryPrefixes = bp; return true;

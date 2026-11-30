@@ -27,7 +27,7 @@ public sealed class RustyfilesTomlTests
             accent_color = "#3B82F6"       # 文字列内の '#' はコメントではない
             background_opacity = 2e-1
             compact_items = true
-            show_hidden = true
+            show_hidden = true             # 意図的に読み取らないキー（解析は壊れないこと）
 
             [columns]
             created = true
@@ -60,7 +60,11 @@ public sealed class RustyfilesTomlTests
         Assert.Equal("#3B82F6", s.AccentColor);
         Assert.Equal(0.2, s.BackgroundOpacity, 6);
         Assert.True(s.CompactItems);
-        Assert.True(s.ShowHidden);
+
+        // show_hidden / show_dot_files / show_system_files / backdrop / row_selection_box は
+        // 意図的に読み取らない（隠しファイルの表示はエクスプローラー設定に従わせる）。
+        // それらが混ざっていても解析は壊れず、他のキーが生きていることを確認する。
+        Assert.Equal("application", s.DateFormat);
 
         // [[...]] の中のキーがトップレベルや [columns] を上書きしていないこと
         Assert.True(s.Columns.Created);
