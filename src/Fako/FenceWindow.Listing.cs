@@ -23,6 +23,8 @@ public partial class FenceWindow
     private Task? _currentListing;
     private bool _listingClosed;
     private bool _portalMissing;
+    /// <summary>直前に一覧から隠した「実体が見つからないタグ付き項目」の件数（ログの抑制用。-1 = 未計測）。</summary>
+    private int _tagHidden = -1;
     private VirtualizingWrapPanel? _itemsPanel;
     private IconLoadState? _iconLoad;
 
@@ -83,11 +85,20 @@ public partial class FenceWindow
             var manual = Config.Items.ToList();
             var fenced = mode == FenceMode.Unsorted ? App.Current.AllShortcutPaths() : null;
 
-            var (paths, portalMissing) = await Task.Run(
+            var (paths, portalMissing, tagHidden) = await Task.Run(
                 () => EnumerateLocal(mode, portalPath, recentHours, tagId, manual, fenced), ct).ConfigureAwait(true);
             if (IsStale(cts, pageId)) return;
 
             _portalMissing = portalMissing;
+
+            // 実体が見つからないタグ付き項目を隠した件数は、変わったときだけ書く
+            // （同じフェンスを何度も読み直すたびにログが伸びないように）。
+            if (tagHidden != _tagHidden)
+            {
+                _tagHidden = tagHidden;
+                if (tagHidden > 0)
+                    Log.Info($"tag fence: 実体が見つからない {tagHidden} 件を一覧から隠しました（tagId={tagId}、tags.json は変更していません）");
+            }
 
             // タグ照合の索引は一覧 1 回につき 1 個だけ作る。パスの正規化をここでまとめて済ませるので、
             // 各チャンクの CreateItem は辞書引き 1 回になり、ファイルごとのストア全件走査が起きない。
@@ -139,27 +150,34 @@ public partial class FenceWindow
         }
     }
 
-    /// <summary>一覧の内容を作る（UI スレッド以外で動く）。</summary>
-    private static (List<string> Paths, bool PortalMissing) EnumerateLocal(
+    /// <summary>
+    /// 一覧の内容を作る（UI スレッド以外で動く）。
+    /// <c>TagHidden</c> は、実体が見つからないタグ付き項目を隠した件数（タグフェンス以外は 0）。
+    /// </summary>
+    private static (List<string> Paths, bool PortalMissing, int TagHidden) EnumerateLocal(
         FenceMode mode, string? portalPath, int recentHours, int? tagId, List<string> manual, HashSet<string>? fenced)
     {
         switch (mode)
         {
             case FenceMode.Portal:
                 bool missing = string.IsNullOrEmpty(portalPath) || !Directory.Exists(portalPath);
-                return (FolderListing.List(portalPath).ToList(), missing);
+                return (FolderListing.List(portalPath).ToList(), missing, 0);
             case FenceMode.Unsorted:
-                return (UnsortedPaths(fenced ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase)).ToList(), false);
+                return (UnsortedPaths(fenced ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase)).ToList(), false, 0);
             case FenceMode.Recent:
-                return (FolderListing.RecentFiles(recentHours, 100).ToList(), false);
+                return (FolderListing.RecentFiles(recentHours, 100).ToList(), false, 0);
             case FenceMode.Tag:
-                if (tagId is not int id) return (new List<string>(), false);
+                if (tagId is not int id) return (new List<string>(), false, 0);
                 // この処理は Task.Run（UI スレッド外）で動く。公開中のストアは UI スレッドの
                 // ToggleTag / タグ作成が差し替えるため、列挙には独立した複製を使う。
                 var store = RustyfilesBridge.LoadTagsSnapshot();
-                return (store.GetPathsForTag(id), false);
+                // 削除・移動済みのパスは表示しない（tags.json のエントリは消さない）。
+                // 実在の問い合わせはこの背景スレッド上でだけ行う。
+                var visible = TagFenceFilter.Visible(store.GetPathsForTag(id), TagFenceFilter.Exists, out int hidden);
+                // 呼び出し側はチャンク分割に List を使うので、ここで 1 回だけ詰め替える。
+                return (visible.ToList(), false, hidden);
             default:
-                return (manual, false);
+                return (manual, false, 0);
         }
     }
 
@@ -224,9 +242,8 @@ public partial class FenceWindow
             {
                 int index = batch[k];
                 state.Fetched[index] = true;
-                var previous = state.Items[index];
-                var item = new FenceItem(previous.Path, previous.Name, previous.Exists, previous.IsFolder,
-                    previous.TypeName, previous.Size, previous.Modified, icons[k]);
+                // アイコンだけを差し替える。作り直すとタグ・Git・作成日時などの列が落ちる。
+                var item = state.Items[index].WithIcon(icons[k]);
                 state.Items[index] = item;
                 if (index >= _items.Count) continue;
                 // その間に一覧が入れ替わっていたら、この位置には触らない。

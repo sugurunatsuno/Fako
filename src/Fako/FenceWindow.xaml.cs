@@ -2041,6 +2041,7 @@ public partial class FenceWindow : Window
         var m = new ContextMenu();
         if (IsRemote) AddRemoteFenceMenuItems(m);
         if (IsApps) AddAppsFenceMenuItems(m);
+        if (IsTag) AddTagFenceMenuItems(m);
 
         // エクスプローラーのデスクトップメニューと同じ並び: 表示 → 並べ替え
         var view = new MenuItem { Header = "表示", InputGestureText = "Ctrl+ホイール" };
