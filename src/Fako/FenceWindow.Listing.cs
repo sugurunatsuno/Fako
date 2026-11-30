@@ -306,7 +306,7 @@ public partial class FenceWindow
         // 表示範囲が広い・スクロールしたなどで、まだ足りない分を続けて読む。
         // 同期のまま再帰すると、連続して失敗したときにスタックを使い切るので、一度 UI に返す。
         if (ReferenceEquals(_iconLoad, state))
-            Dispatcher.BeginInvoke(DispatcherPriority.Background, QueueVisibleIcons);
+            _ = Dispatcher.BeginInvoke(DispatcherPriority.Background, QueueVisibleIcons);
     }
 
     /// <summary>この一覧のアイコン読み込みを続けてよいか。</summary>
