@@ -11,7 +11,8 @@
 dotnet test tests/Fako.Tests/Fako.Tests.csproj -c Release
 ```
 
-- **302 件 / 失敗 0 / スキップ 0**（約 10 秒、WPF オフスクリーン描画検証・SSH エージェント通信検証を含む。SSH エージェントの試験は名前付きパイプが使えない環境では除外）
+- **557 件 / 失敗 0 / スキップ 0**（ビルドは 0 エラー。警告は NuGet の脆弱性情報を取得できない旨のみ）
+- 1.2.0 時点は **302 件 / 失敗 0 / スキップ 0**（約 10 秒、WPF オフスクリーン描画検証・SSH エージェント通信検証を含む。SSH エージェントの試験は名前付きパイプが使えない環境では除外）
 - 内訳:
   - `DesktopBackgroundTests` — 画面基準の画像配置・座標変換・枠の太さ補正・WPF `RenderTargetBitmap` ピクセル描画検証（移動固定・角丸クリップ・透過率・欠損フォールバック・再デコードなし）
   - `SshAgentClientTests` — OpenSSH Agent プロトコル（RFC 9987）の名前付きパイプ通信、鍵一覧取得・署名要求・拒否／異常長／途中切断／タイムアウト、パイプ名解決・正規化、`.pub` 公開鍵の指紋計算、エラー文言
@@ -23,6 +24,14 @@ dotnet test tests/Fako.Tests/Fako.Tests.csproj -c Release
   - `ConfigMigrationTests` — `Items` / `Tabs` / `Fences` の null および背景画像設定の不正値を正規化する
   - `RuleEngineTests` — 拡張子・種類・名前・正規表現の条件評価と検証
   - `FolderListingTests` — フォルダー列挙の境界、最近のファイルのクランプ・並び順、自然順
+  - `RustyfilesTomlTests` / `RustyfilesDateFormatTests` — `settings.toml` の解析（型・範囲・エスケープ）と `date_format` の変換
+  - `RustyfilesTagStoreTests` / `TagPathTests` — `tags.json` の読み込み（ファイルが無い＝タグ 0 件で、既定タグを作らない）、`next_id` の正規化、壊れたファイルを上書きしないこと、パス表記のゆれの吸収
+  - `RustyfilesTagWriteTests` — 操作ベースの更新と原子的な置換、置換に失敗したときに既存ファイルを壊さないこと、lost update の防止
+  - `RustyfilesTagConcurrencyTests` — copy-on-write の維持（背景スレッドが列挙している間に公開中の一覧を書き換えない）
+  - `TagWriteCoordinatorTests` — 保存の非同期化（UI スレッドから切り離し、「保存できた／変更なし／競合／失敗」で通知と再読み込みが変わること）
+  - `RustyfilesRobustnessTests` — 外部から書き換えられた `tags.json` / `settings.toml` の異常値（`next_id` の桁あふれ、孤立サロゲート、型不一致、重複パス、デバイスパス、lost update）
+  - `RustyfilesTagIndexTests` / `TagFenceFilterTests` / `TagCleanupPlannerTests` — タグ索引、3 値の実在判定と存在しない項目の除外、存在しない項目の整理（5,000 件相当の所要時間計測を含む）
+  - `RustyfilesIntegrationTests` — `settings.toml` の取り込み（テーマ・アクセント色・背景の不透明度・コンパクト表示・拡張子表示・フォルダー優先・サイズ表記・詳細表示の列・メニュー）
 
 CI（`.github/workflows/ci-cd.yml`）は main への push と Pull Request で
 `src/Fako`・`tests/Fako.RemoteTests` をビルドし、`Fako.Tests` があれば同じテストを実行します。
@@ -45,6 +54,9 @@ CI（`.github/workflows/ci-cd.yml`）は main への push と Pull Request で
 | 1.0.1 のインストール（Release 資産） | OK（SHA256 一致、1.0.1 で起動） |
 | 1.0.1 の null 設定（Items / Tabs / Style） | OK（正規化して起動） |
 | 設定画面（1.0.0、アップデート項目を含む） | OK |
+
+Rustyfiles 連携は、実機の `%APPDATA%\rustyfiles\tags.json` がまだ無いため（Rustyfiles 側でタグを作ると生成される）、
+実機 GUI のスモークは未実施です。ロジックは自動テストで確認し、実機での操作確認は下のチェックリストに残しています。
 
 ### CI/CD
 
@@ -91,11 +103,25 @@ CI（`.github/workflows/ci-cd.yml`）は main への push と Pull Request で
 | まとめ移動 | Ctrl+Shift+クリック、相対移動、スナップ除外 | 手動 |
 | 元に戻す | Ctrl+Z（削除・フェンス間移動、最大 20 件） | 手動 |
 | 外観 | 背景色・背景画像（画面固定）・タイトル・枠・角・文字、既定／一括適用 | 自動（座標・WPF 描画）／手動（実機 UI） |
-| 設定 | 全般／スナップ／自動振り分け／外観／情報 | 手動 |
+| 設定 | 全般／スナップ／自動振り分け／外観／Rustyfiles 連携／情報 | 手動 |
 | 入出力 | 設定の書き出し／読み込み、バックアップ | 自動（ロジック）／手動（UI） |
 | 常駐 | トレイメニュー、自動起動、設定フォルダーを開く | 自動（登録）／手動（メニュー） |
 | アップデート | 起動時確認、手動確認、ダウンロード、SHA256、再起動 | 自動（解析・通信・適用）／手動（通知 UI） |
 | CI/CD | main push でビルド・テスト・Release 自動作成 | 自動（GitHub Actions）／手動（資産の実行確認） |
+| Rustyfiles | タグフェンス、タグの付与／解除、設定・外観・列の取り込み | 自動（解析・保存・競合・保護）／手動（実機 UI） |
+
+### Rustyfiles 連携（手動確認）
+
+タグの読み書き・競合・保護は自動テストで確認済みです。以下は実機の GUI で見る項目です（いずれも未実施）。
+
+| 確認項目 | 見るポイント |
+|---|---|
+| タグが 0 件のときのタグ選択ダイアログ | 空のまま開けること、その場でタグを作れること、勝手にタグが増えないこと |
+| タグフェンスへのドロップと `Delete` | ドロップで付与、`Delete` で解除、ファイル自体は移動しないこと |
+| 存在しないファイルの非表示 | 消えたファイルが一覧に出ないこと、タグは自動で消えないこと |
+| オフライン・アクセス拒否のときの状態行 | 「接続できない項目が N 件あります」が出て、一覧から隠れること |
+| 競合時の通知 | Rustyfiles と同時に更新したとき、上書きせずに通知が出ること |
+| Rustyfiles で作ったタグの読み取り | 先に Rustyfiles で作ったタグと色がそのまま出ること |
 
 ## 1.2.0 の変更
 
