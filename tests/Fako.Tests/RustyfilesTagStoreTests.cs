@@ -10,7 +10,12 @@ namespace Fako.Tests;
 /// Rustyfiles の tags.json の扱い（初回作成・next_id の正規化・壊れたファイルの保護）の退行防止テスト。
 /// Rustyfiles は tags.json を起動時に作らず、最初にタグを付けたときに作る。
 /// そのため「ファイルが無い＝タグ 0 件」であり、Fako 側が既定タグを捏造してはいけない。
+/// <para>
+/// tags.json のパス差し替えは静的状態なので、<see cref="RustyfilesTagBridgeCollection"/> で
+/// 同じ状態を使うテストと直列に走らせる。
+/// </para>
 /// </summary>
+[Collection(RustyfilesTagBridgeCollection.Name)]
 public sealed class RustyfilesTagStoreTests
 {
     [Fact]

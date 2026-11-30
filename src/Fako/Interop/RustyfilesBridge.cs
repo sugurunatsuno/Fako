@@ -154,9 +154,17 @@ internal static class RustyfilesBridge
     /// <summary>
     /// tags.json を読み込む。ファイルが無ければ「タグ定義なし」を返す
     /// （Rustyfiles は最初にタグを付けたときに自ら作るので、こちらからは作らない）。
+    /// <para>
+    /// 返るインスタンスはキャッシュと共有されるため、<b>書き換えてはいけない</b>（copy-on-write）。
+    /// 変更したいときは <see cref="LoadTagsSnapshot"/> で複製し、保存に成功したら
+    /// <see cref="SaveTags"/> にキャッシュを差し替えさせる。列挙（<c>GetPathsForTag</c> 等）は
+    /// 公開中のインスタンスをそのまま読んでよい（一度公開したインスタンスは変更されないため）。
+    /// </para>
     /// </summary>
     public static RustyfilesTagStore LoadTags()
     {
+        // キャッシュ・stamp・読み取り可否の遷移はすべてこのロック内で行う（途中まで読めた内容で
+        // 上書きしないため）。ファイル読み取りは共有違反時の短い再試行を含むが、通常は数 ms で終わる。
         lock (Gate)
         {
             var path = TagsPath;
@@ -204,8 +212,21 @@ internal static class RustyfilesBridge
     }
 
     /// <summary>
+    /// 公開中のタグストアの独立した複製を返す（copy-on-write 用）。
+    /// 内容を変更して保存する場合や、背景スレッドで参照する場合はこちらを使う。
+    /// 公開中のインスタンスは変更されないので、複製の作成そのものはロックを必要としない
+    /// （ロックを持つのは <see cref="LoadTags"/> のキャッシュ読み出しの間だけ）。
+    /// </summary>
+    internal static RustyfilesTagStore LoadTagsSnapshot() => LoadTags().Clone();
+
+    /// <summary>
     /// tags.json を原子的に保存する。壊れている（読み取れない）ファイルは上書きせず false を返す。
     /// 書き込み前に next_id を「既存の最大 id + 1」へ揃える（引数のストアもその値になる）。
+    /// <para>
+    /// 成功すると引数のインスタンスがそのままキャッシュとして公開される。以後そのインスタンスを
+    /// 書き換えると別スレッドの列挙とぶつかるので、呼び出し側は保存後にもう触らないこと
+    /// （変更したいときは <see cref="LoadTagsSnapshot"/> で複製を取り直す）。
+    /// </para>
     /// </summary>
     public static bool SaveTags(RustyfilesTagStore store)
     {
@@ -290,24 +311,37 @@ internal static class RustyfilesBridge
         lock (Gate) { _settingsCache = null; _settingsStamp = default; _lastSettingsFailure = null; }
     }
 
-    /// <summary>指定パスに付いている Rustyfiles タグ一覧を返す。</summary>
-    public static List<RustyfilesTagDef> GetTagsForPath(string path) =>
-        LoadTags().GetTagsForPath(path);
+    /// <summary>
+    /// 指定パスに付いている Rustyfiles タグ一覧を返す。読み取りだけなので公開中のインスタンスを
+    /// そのまま使う（copy-on-write により、公開後のインスタンスは別スレッドから書き換わらない）。
+    /// 同じ塊（フォルダー 1 回分など）で多数のパスを引く場合は、<paramref name="snapshot"/> に
+    /// 1 回だけ取った <see cref="LoadTagsSnapshot"/> を渡すと、呼び出しごとの読み出しを省ける。
+    /// </summary>
+    /// <param name="snapshot">呼び出し側で 1 回だけ取ったタグストアの複製（省略時は公開中のストア）。</param>
+    public static List<RustyfilesTagDef> GetTagsForPath(string path, RustyfilesTagStore? snapshot = null) =>
+        (snapshot ?? LoadTags()).GetTagsForPath(path);
 
-    /// <summary>指定パスにタグを付与／解除して保存する（保存できなければ false）。</summary>
+    /// <summary>
+    /// 指定パスにタグを付与／解除して保存する（保存できなければ false）。
+    /// 公開中のインスタンスは書き換えず、複製を変更してから保存する（copy-on-write）。
+    /// </summary>
     public static bool ToggleTag(IEnumerable<string> paths, int tagId, bool assign)
     {
-        var store = LoadTags();
+        // LoadTags の戻り値はキャッシュと共有されていて、一覧の列挙（Task.Run 上）が同時に読む。
+        // ここで直接 SetTag すると列挙中に List が変わり、一覧の更新が例外で止まる。
+        var store = LoadTagsSnapshot();
         bool changed = false;
         foreach (var p in paths)
         {
             if (store.SetTag(p, tagId, assign)) changed = true;
         }
         if (!changed) return false;
+
+        // Gate は Monitor（再入可能）なので、SaveTags が同じスレッドでロックを取り直しても止まらない。
         if (SaveTags(store)) return true;
 
-        // 書き込めなかったので、メモリ上の変更を捨ててディスクの内容に戻す
-        InvalidateTagsCache();
+        // 書き込めなかった。公開中のキャッシュには手を付けていないので、変更した複製を捨てるだけでよい
+        // （ディスクは読めた内容のまま＝読み取り専用の扱いを維持する）。
         return false;
     }
 

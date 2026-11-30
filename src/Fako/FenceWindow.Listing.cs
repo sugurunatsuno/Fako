@@ -92,7 +92,12 @@ public partial class FenceWindow
             {
                 var chunk = paths.GetRange(i, Math.Min(MetaChunkSize, paths.Count - i));
                 var batch = await ShellListingWorker.InvokeAsync(
-                    () => chunk.Select(p => ShellIcons.CreateItem(p, 0, includeGit, includeGitCommit)).ToList(), ct).ConfigureAwait(true);
+                    () =>
+                    {
+                        // 背景スレッドなので、UI スレッドが差し替えるタグストアは塊ごとに 1 回だけ複製して使い回す
+                        var tags = RustyfilesBridge.LoadTagsSnapshot();
+                        return chunk.Select(p => ShellIcons.CreateItem(p, 0, includeGit, includeGitCommit, tags)).ToList();
+                    }, ct).ConfigureAwait(true);
                 if (IsStale(cts, pageId)) return;
                 loaded.AddRange(batch);
             }
@@ -139,7 +144,9 @@ public partial class FenceWindow
                 return (FolderListing.RecentFiles(recentHours, 100).ToList(), false);
             case FenceMode.Tag:
                 if (tagId is not int id) return (new List<string>(), false);
-                var store = RustyfilesBridge.LoadTags();
+                // この処理は Task.Run（UI スレッド外）で動く。公開中のストアは UI スレッドの
+                // ToggleTag / タグ作成が差し替えるため、列挙には独立した複製を使う。
+                var store = RustyfilesBridge.LoadTagsSnapshot();
                 return (store.GetPathsForTag(id), false);
             default:
                 return (manual, false);

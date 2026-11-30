@@ -989,6 +989,28 @@ public sealed class RustyfilesTagStore
         NextId = 1,
     };
 
+    /// <summary>
+    /// このストアの深い複製を返す（copy-on-write 用）。<c>Defs</c> / <c>Items</c> と、
+    /// 各 item の <c>Tags</c> リストまで複製するので、複製を書き換えても元のインスタンスは変わらない。
+    /// RustyfilesBridge が公開したインスタンス（<c>LoadTags</c> の戻り値）はキャッシュと共有されており
+    /// 別スレッドが読んでいるため、変更は必ずこの複製に対して行う。
+    /// </summary>
+    public RustyfilesTagStore Clone() => new()
+    {
+        Defs = Defs.Where(d => d is not null)
+            .Select(d => new RustyfilesTagDef { Id = d.Id, Name = d.Name, Color = d.Color })
+            .ToList(),
+        Items = Items.Where(i => i is not null)
+            .Select(i => new RustyfilesTaggedItem
+            {
+                Path = i.Path,
+                // Tags は省略・null もあり得るので、複製側では必ず書き込み可能なリストにする
+                Tags = i.Tags is null ? new List<int>() : new List<int>(i.Tags),
+            })
+            .ToList(),
+        NextId = NextId,
+    };
+
     /// <summary>次に使うタグ ID（既存の最大 id + 1、定義が無ければ 1）。</summary>
     public int NextTagId() => (Defs.Count == 0 ? 0 : Defs.Max(d => d.Id)) + 1;
 
