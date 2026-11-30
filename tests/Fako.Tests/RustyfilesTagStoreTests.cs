@@ -273,7 +273,7 @@ public sealed class RustyfilesTagStoreTests
     [Theory]
     [InlineData("{\"defs\": [], \"items\": [], \"next_id\": 1}")]
     [InlineData("{\"defs\": [], \"items\": []}")]                          // next_id が無くても読める（1 に正規化）
-    [InlineData("{\"defs\": [{\"id\": 1, \"name\": \"赤\", \"color\": \"#EF4444\"}]}")]   // items が無くても読める
+    [InlineData("{\"defs\": [{\"id\": 1, \"name\": \"赤\", \"color\": \"#EF4444\"}], \"items\": []}")]   // items は空配列で省略可（キー自体は必須）
     [InlineData("{ \"DEFS\": [{ \"ID\": 2, \"NAME\": \"青\" }], \"ITEMS\": [] }")]        // 大小文字違い
     [InlineData("{\"defs\": [], \"items\": [], \"next_id\": 1,}")]         // 末尾カンマ
     public void TryParseJson_AcceptsMinimalAndCaseInsensitiveShapes(string json)

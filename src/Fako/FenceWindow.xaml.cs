@@ -955,7 +955,7 @@ public partial class FenceWindow : Window
     /// <c>TagsOnly</c> が true のディレクトリ（Rustyfiles の置き場所）は tags.json の変更だけを見る
     /// （ログの追記や settings.toml・desktop-layout.json の書き換えでフェンスを作り直さない）。
     /// </summary>
-    private IEnumerable<(string Dir, bool TagsOnly)> WatchedDirectories()
+    private IEnumerable<(string Dir, bool TagsOnly)> WatchedDirectories(bool needsTags)
     {
         IEnumerable<(string Dir, bool TagsOnly)> dirs = Config.Mode switch
         {
@@ -965,10 +965,10 @@ public partial class FenceWindow : Window
             FenceMode.Apps => FolderListing.StartMenuProgramRoots().Select(dir => (dir, false)),
             _ => Array.Empty<(string, bool)>(),
         };
-        // 監視の要否は「タグフェンスか」「詳細表示でタグ列を出しているか」で決まる（純粋な規則）。
-        // ディレクトリがまだ無い場合は SetupWatchers が作成待ちのタイマーを張る。
-        if (WatcherPolicy.ShouldWatchTags(Config.Mode, Config.View, HasVisibleTagsColumn())
-            && Directory.Exists(RustyfilesBridge.RoamingDir))
+        // 監視の要否は呼び出し側（SetupWatchers）が 1 回だけ決めて渡す。ここで
+        // ShouldWatchTags / LoadSettings（tags.json の書込と同じ Gate）を取り直さない
+        // （UI スレッドで Gate を待つ時間を増やさない）。
+        if (needsTags && Directory.Exists(RustyfilesBridge.RoamingDir))
         {
             return dirs.Append((RustyfilesBridge.RoamingDir, true));
         }

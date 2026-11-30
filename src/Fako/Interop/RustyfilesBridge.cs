@@ -360,32 +360,14 @@ internal static class RustyfilesBridge
 
             for (int attempt = 0; attempt < UpdateAttempts; attempt++)
             {
-                // キャッシュではなくディスクから読み直す。ここで読めない／壊れているなら何も書かない
-                if (!TryReadLatestTags(path, out var latest, out var fingerprint))
-                    return TagsUpdateOutcome.Failed;
-
-                // 公開中のインスタンスは列挙（背景スレッド）と共有されているので、必ず複製を変更する
-                var working = latest.Clone();
-                var (changed, value) = mutate(working);
-                if (!changed)
+                var outcome = UpdateOnce(path, mutate, out var value);
+                if (outcome != TagsUpdateOutcome.Conflict)
                 {
-                    // 変更なし。書き込みもしない（更新日時を動かさない）
-                    PublishTags(latest, fingerprint.Stamp);
+                    // Saved / Unchanged / Failed は再試行しない
+                    // （Failed の一時ファイルは片付け済み。公開中のキャッシュも触らない）
                     result = value;
-                    return TagsUpdateOutcome.Unchanged;
+                    return outcome;
                 }
-
-                working.NormalizeNextId();
-
-                var written = WriteTagsAtomically(path, working, fingerprint, out _);
-                if (written == WriteOutcome.Saved)
-                {
-                    PublishTags(working, ReadTagsStamp(path));
-                    result = value;
-                    return TagsUpdateOutcome.Saved;
-                }
-                if (written == WriteOutcome.Failed)
-                    return TagsUpdateOutcome.Failed;   // 一時ファイルは片付け済み。公開中のキャッシュも触らない
 
                 // 競合: 読んだ後に外部が更新していた。少し待って読み直し、mutate を適用し直す
                 if (attempt < UpdateAttempts - 1)
@@ -396,6 +378,62 @@ internal static class RustyfilesBridge
             Log.Info("警告: Rustyfiles の tags.json が他のプロセスに更新され続けるため、タグの更新を中止しました");
             return TagsUpdateOutcome.Conflict;
         }
+    }
+
+    /// <summary>
+    /// 再試行を<b>呼び出し側</b>が行う版（ロック内で 1 回だけ読み直して保存する）。
+    /// <para>
+    /// 「存在しない項目のタグを整理」のように、保存の直前に<b>ファイルシステムへ問い合わせ直したい</b>
+    /// 経路で使う。内部の再試行ループに任せると <paramref name="mutate"/> が前回の判定結果を
+    /// 使い回してしまい、確認ダイアログの間に戻ってきた（＝Present になった）対象からもタグを外す。
+    /// 呼び出し側は <see cref="TagsUpdateOutcome.Conflict"/> のたびに判定をやり直してから
+    /// 呼び直すこと（判定＝ファイルシステムへの問い合わせは、必ずこの API の外＝ロックの外で行う）。
+    /// </para>
+    /// </summary>
+    internal static TagsUpdateOutcome UpdateTagsOnce<T>(
+        Func<RustyfilesTagStore, (bool Changed, T Result)> mutate,
+        out T result)
+    {
+        ArgumentNullException.ThrowIfNull(mutate);
+        lock (Gate) return UpdateOnce(TagsPath, mutate, out result);
+    }
+
+    /// <summary>
+    /// 1 回分の「読み直し → 複製を変更 → 原子的な保存」。競合のときだけ呼び出し側が再試行できる。
+    /// 呼び出し側が <see cref="Gate"/> を取った状態で呼ぶこと。
+    /// </summary>
+    private static TagsUpdateOutcome UpdateOnce<T>(
+        string path,
+        Func<RustyfilesTagStore, (bool Changed, T Result)> mutate,
+        out T result)
+    {
+        result = default!;
+
+        // キャッシュではなくディスクから読み直す。ここで読めない／壊れているなら何も書かない
+        if (!TryReadLatestTags(path, out var latest, out var fingerprint))
+            return TagsUpdateOutcome.Failed;
+
+        // 公開中のインスタンスは列挙（背景スレッド）と共有されているので、必ず複製を変更する
+        var working = latest.Clone();
+        var (changed, value) = mutate(working);
+        if (!changed)
+        {
+            // 変更なし。書き込みもしない（更新日時を動かさない）
+            PublishTags(latest, fingerprint.Stamp);
+            result = value;
+            return TagsUpdateOutcome.Unchanged;
+        }
+
+        working.NormalizeNextId();
+
+        var written = WriteTagsAtomically(path, working, fingerprint, out _);
+        if (written == WriteOutcome.Saved)
+        {
+            PublishTags(working, ReadTagsStamp(path));
+            result = value;
+            return TagsUpdateOutcome.Saved;
+        }
+        return written == WriteOutcome.Failed ? TagsUpdateOutcome.Failed : TagsUpdateOutcome.Conflict;
     }
 
     /// <summary>
@@ -511,9 +549,16 @@ internal static class RustyfilesBridge
     /// 置換が他プロセスに阻まれた場合（Rustyfiles が tags.json を開いている等）は少し待って
     /// 数回再試行し、最後まで失敗したらログを出して失敗を返す。一時ファイルは必ず片付ける。
     /// <para>
-    /// <paramref name="expected"/> を渡すと、置換の直前に現在の指紋（更新日時 + 長さ）と比べ、
-    /// 違っていれば上書きせず <see cref="WriteOutcome.Conflict"/> を返す（呼び出し側が読み直す）。
-    /// 置換の直前に、既存の tags.json を <c>tags.json.bak</c> へベストエフォートで退避する（復旧用）。
+    /// 順序は「退避（tags.json.bak）→ 指紋の照合 → 即 <see cref="File.Replace(string, string, string)"/>
+    /// → 書き込み内容の読み直し確認」。照合と置換の間には一切の I/O を挟まない（その隙間が
+    /// 外部更新との競合の窓になるため）。置換の直後に外部が上書きした場合は、読み直した内容が
+    /// 自分の書いた内容と違うので <see cref="WriteOutcome.Conflict"/> として返す（復旧は .bak と
+    /// ユーザーへの通知に委ねる）。
+    /// </para>
+    /// <para>
+    /// ただし、非協調の外部プロセス（Rustyfiles 等）が同じファイルを書き換える場合、
+    /// 「指紋を読む」と「置換する」の間の競合は原理的に消せない（OS に compare-and-swap が無い）。
+    /// ここで縮められるのはその窓を最小にすることまでで、起きた場合は上の読み直し確認で検出する。
     /// </para>
     /// </summary>
     private static WriteOutcome WriteTagsAtomically(
@@ -535,7 +580,6 @@ internal static class RustyfilesBridge
         // 置換は同一ボリュームでしか行えないので、一時ファイルは必ず同じディレクトリに作る。
         // 名前は書き手ごとに変える（別プロセスの Fako が同時に書いても中身が混ざらないように）
         var tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        bool backedUp = false;
         try
         {
             var dir = Path.GetDirectoryName(path);
@@ -543,14 +587,20 @@ internal static class RustyfilesBridge
 
             WriteTextDurable(tmp, json);
 
+            // 退避は照合より先に済ませる（復旧用の .bak を必ず残す）。その直後にフックを呼び、
+            // テストではここで外部更新を注入できるようにする（実運用では null）。
+            TryBackupTagsFile(path);
+            TagsBackupCompleted?.Invoke(path);
+
+            var expectedBytes = Utf8NoBom.GetBytes(json);
             for (int attempt = 0; attempt < WriteAttempts; attempt++)
             {
                 attempts = attempt + 1;
 
                 if (expected is { } fingerprint)
                 {
-                    // 置換直前に指紋を確認する。変わっていれば外部が更新しているので、
-                    // この内容では上書きせず読み直させる（lost update の防止）
+                    // 置換直前に指紋を照合し、そのまま置換へ進む（間に I/O を挟まない）。
+                    // 変わっていれば外部が更新しているので、この内容では上書きせず読み直させる
                     if (!TryReadTagsFingerprint(path, out var current) || current != fingerprint)
                     {
                         Log.Info("Rustyfiles の tags.json が読み込み後に更新されたため、最新の内容でやり直します");
@@ -558,17 +608,9 @@ internal static class RustyfilesBridge
                     }
                 }
 
-                if (!backedUp)
-                {
-                    // 復旧用に、上書きする前の内容を退避しておく（失敗しても本処理は続行する）
-                    TryBackupTagsFile(path);
-                    backedUp = true;
-                }
-
                 try
                 {
                     ReplaceTagsFile(tmp, path);
-                    return WriteOutcome.Saved;
                 }
                 catch (IOException ex) when (attempt < WriteAttempts - 1)
                 {
@@ -580,7 +622,17 @@ internal static class RustyfilesBridge
                         // 置換が途中まで進んで一時ファイルが消えていた。内容を書き直してやり直す
                         WriteTextDurable(tmp, json);
                     }
+                    continue;
                 }
+
+                // 置換の直後（内容の確認前）のフック。テストではここで外部による上書きを注入する
+                TagsReplaced?.Invoke(path);
+
+                // 自分の書いた内容がディスクに残っているかを読み直して確認する。
+                // 置換とこの読み直しの間に外部が上書きしていれば、ここで競合として検出できる
+                if (IsContentOnDisk(path, expectedBytes)) return WriteOutcome.Saved;
+                Log.Info("Rustyfiles の tags.json を置換した直後に外部が更新されたため、最新の内容でやり直します");
+                return WriteOutcome.Conflict;
             }
 
             // 最後の試行の例外は下の catch に落ちるので、ここへは来ない
@@ -595,6 +647,37 @@ internal static class RustyfilesBridge
         {
             // 成功しても失敗しても一時ファイルを残さない
             TryDeleteFile(tmp);
+        }
+    }
+
+    /// <summary>
+    /// テスト用: <c>tags.json.bak</c> への退避を終えた直後（指紋の照合前）に呼ばれる。
+    /// ここで tags.json を書き換えると「退避の後に外部が更新した」状況を再現できる。
+    /// 実運用では null（本番の挙動には影響しない）。
+    /// </summary>
+    internal static Action<string>? TagsBackupCompleted { get; set; }
+
+    /// <summary>
+    /// テスト用: tags.json の置換に成功した直後（書き込み内容の確認前）に呼ばれる。
+    /// ここでファイルを書き換えると「置換の直後に外部が上書きした」状況を再現できる。
+    /// 実運用では null（本番の挙動には影響しない）。
+    /// </summary>
+    internal static Action<string>? TagsReplaced { get; set; }
+
+    /// <summary>
+    /// 置換した内容がそのままディスクに残っているか。読み直せないときは「確認できない」＝false
+    /// （呼び出し側は競合として扱い、最新の内容でやり直す）。
+    /// </summary>
+    private static bool IsContentOnDisk(string path, byte[] expected)
+    {
+        try
+        {
+            var actual = File.ReadAllBytes(path);
+            return actual.AsSpan().SequenceEqual(expected);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
         }
     }
 

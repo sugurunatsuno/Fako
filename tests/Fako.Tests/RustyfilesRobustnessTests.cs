@@ -242,16 +242,17 @@ public sealed class RustyfilesRobustnessTests
     }
 
     [Fact]
-    public void TryParseJson_StillAcceptsMissingItemsAndRejectsBrokenShapes()
+    public void TryParseJson_RejectsMissingItemsAndBrokenShapes()
     {
-        // items 欠落は妥当な JSON として読める（空扱い）
-        Assert.True(
+        // items 欠落は「書き込み途中の内容」として読めないファイル扱いにする。
+        // 欠落を空と解釈して書き戻すと、他アプリが書いたタグを消してしまう
+        Assert.False(
             RustyfilesTagStore.TryParseJson(
                 """{ "defs": [{ "id": 1, "name": "赤" }] }""",
-                out var store,
-                out var failure), failure);
-        Assert.Empty(store.Items);
-        Assert.Single(store.Defs);
+                out _,
+                out var missingItems));
+        Assert.False(string.IsNullOrWhiteSpace(missingItems));
+        Assert.Contains("items", missingItems!);
 
         // 型不一致・構造不正は読み取り専用（失敗）側に倒す
         foreach (var broken in new[]

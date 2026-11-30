@@ -79,6 +79,11 @@ internal static class TagFenceFilter
     /// ファイルシステムへの問い合わせは共有の切断などで待たされることがあるため、
     /// UI スレッドから直接呼ばず背景スレッドで使うこと。
     /// </para>
+    /// <para>
+    /// 相対パス・ドライブ相対パス（<c>a.txt</c> / <c>C:foo</c>）は、カレントディレクトリ基準で
+    /// 解決すると別の対象を見てしまうため <see cref="TagPathStatus.Unknown"/> にする。
+    /// 絶対パスとして扱えないものは「不在を確認できた」とは言えない。
+    /// </para>
     /// </summary>
     internal static TagPathStatus Probe(string path)
     {
@@ -88,10 +93,16 @@ internal static class TagFenceFilter
         // タグの対象にはならないので「存在しない」とも「判断できない」とも決めず Unknown にする
         if (FolderListing.IsShellItem(path) || FolderListing.IsAppItem(path)) return TagPathStatus.Unknown;
 
+        // 保存されているのは絶対パスだけ。相対パス（"a.txt"）やドライブ相対パス（"C:foo"）を
+        // カレントディレクトリ基準で絶対化すると、まったく別の場所を見て「不在」と判定してしまう。
+        // Missing はタグを外す条件なので、CWD で解決せず「判断できない」に倒す。
+        if (!Path.IsPathFullyQualified(path)) return TagPathStatus.Unknown;
+
         string full;
         try
         {
-            // 保存されているのは絶対パスだが、表記ゆれに備えて絶対化してから調べる
+            // 絶対パスだけを通したうえで正規化する（"C:\a\..\b" のような表記ゆれを揃える）。
+            // CWD に依存する解決はここでは起きない
             full = Path.GetFullPath(path);
         }
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException

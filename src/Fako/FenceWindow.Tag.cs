@@ -20,6 +20,14 @@ public partial class FenceWindow
     /// <summary>「存在しない項目のタグを整理」の実行中フラグ（確認ダイアログを含めて二重に始めない）。</summary>
     private bool _tagCleanupBusy;
 
+    /// <summary>
+    /// 整理の保存が競合したとき、判定からやり直す回数と待ち時間。
+    /// 判定（ファイルシステムへの問い合わせ）は毎回やり直すので、外部が更新し続けても
+    /// 前回の「不在」判定でタグを外すことはない。
+    /// </summary>
+    private const int CleanupAttempts = 3;
+    private static readonly int[] CleanupDelaysMs = { 20, 60 };
+
     private bool IsTag => Config.Mode == FenceMode.Tag;
 
     /// <summary>
@@ -116,8 +124,7 @@ public partial class FenceWindow
                 "Fako", MessageBoxButton.OKCancel, MessageBoxImage.Question);
             if (answer != MessageBoxResult.OK) return;
 
-            // 2. 確認の間に状況が変わっている可能性があるので、保存直前に再判定する。
-            //    戻ってきた（Present）・切断された（Unknown）ものは対象から外れる。
+            // 2. 保存直前の再判定。確認の間に戻ってきた（Present）・切断された（Unknown）ものは対象から外れる。
             var confirmed = await Task.Run(
                 () => TagCleanupPlanner.SelectTargets(listing.Missing, TagFenceFilter.Probe)).ConfigureAwait(true);
             if (confirmed.Count == 0)
@@ -130,16 +137,37 @@ public partial class FenceWindow
 
             // 3. 保存は最後。ロックの中ではファイルシステムへ問い合わせず、最新の tags.json を
             //    読み直して「実際にそのタグが付いている」ものだけを外す（lost update を避ける）。
+            //    競合したときは前回の判定結果を使い回さず、判定からやり直す（確認の後に戻ってきた
+            //    ファイルからタグを外さないため）。判定は UI スレッドの外（この書き込みスレッド）で行う。
             int removed = 0;
             writeStarted = TagWrites.TryWrite(
-                () => RustyfilesBridge.UpdateTagsWithOutcome(store =>
+                () =>
                 {
-                    removed = TagCleanupPlanner.RemoveTag(store, confirmed, tagId);
-                    return removed > 0;
-                }),
+                    for (int attempt = 0; attempt < CleanupAttempts; attempt++)
+                    {
+                        // 再判定は毎回やり直す（前回の Missing の結果をそのまま使わない）
+                        var targets = TagCleanupPlanner.SelectTargets(listing.Missing, TagFenceFilter.Probe);
+                        if (targets.Count == 0) return TagsUpdateOutcome.Unchanged;
+
+                        var result = RustyfilesBridge.UpdateTagsOnce<bool>(
+                            store =>
+                            {
+                                removed = TagCleanupPlanner.RemoveTag(store, targets, tagId);
+                                return (removed > 0, removed > 0);
+                            },
+                            out _);
+                        if (result != TagsUpdateOutcome.Conflict) return result;
+                        if (attempt < CleanupAttempts - 1)
+                            Thread.Sleep(CleanupDelaysMs[Math.Min(attempt, CleanupDelaysMs.Length - 1)]);
+                    }
+                    // 外部が更新し続けている。古い判定のまま書き込まず、競合として通知する
+                    return TagsUpdateOutcome.Conflict;
+                },
                 after: outcome =>
                 {
                     _tagCleanupBusy = false;
+                    // Saved 以外は何もしない。Conflict / Failed はコーディネーターが読み直しと
+                    // 「保存できませんでした」の通知を済ませている（成功扱いにしない）。
                     if (outcome is not TagsUpdateOutcome.Saved) return;
                     Log.Info($"tag cleanup: {removed} 件からタグを外しました（tagId={tagId}）");
                 });
