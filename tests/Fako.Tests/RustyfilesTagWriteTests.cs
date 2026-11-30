@@ -182,10 +182,13 @@ public sealed class RustyfilesTagWriteTests
         {
             Assert.True(RustyfilesBridge.ToggleTag(new[] { FileB }, 1, assign: true));
 
-            // 置換に使った一時ファイルを残さない（固定名の .tmp も含めて 0 件）
+            // 置換に使った一時ファイルを残さない（固定名の .tmp も含めて 0 件）。
+            // 置換前の退避（tags.json.bak）は復旧用に意図的に残すので、tags.json と .bak の 2 件になる
             Assert.Empty(TempFiles(dir));
             Assert.False(File.Exists(path + ".tmp"));
-            Assert.Single(Directory.GetFiles(dir));
+            Assert.Equal(
+                new[] { path, path + ".bak" },
+                Directory.GetFiles(dir).OrderBy(p => p, StringComparer.Ordinal));
         });
     }
 

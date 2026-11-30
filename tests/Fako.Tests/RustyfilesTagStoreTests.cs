@@ -56,7 +56,7 @@ public sealed class RustyfilesTagStoreTests
     {
         // モデル単体: 空ストアから最初のタグを作る
         var store = RustyfilesTagStore.Empty();
-        var def = store.AddTagDef("  赤  ", "#EF4444");
+        var def = store.AddTagDef("  赤  ", "#EF4444")!;
 
         Assert.Equal(1, def.Id);
         Assert.Equal("赤", def.Name);   // 前後の空白だけ落とし、名前はそのまま
@@ -123,7 +123,7 @@ public sealed class RustyfilesTagStoreTests
         Assert.Equal(10, store.NextTagId());
 
         // 追加したタグは 10、next_id は 11
-        Assert.Equal(10, store.AddTagDef("緑", "#22C55E").Id);
+        Assert.Equal(10, store.AddTagDef("緑", "#22C55E")!.Id);
         Assert.Equal(11, store.NextId);
     }
 

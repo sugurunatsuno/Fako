@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.IO;
 using System.Text;
@@ -280,14 +281,21 @@ public sealed class RustyfilesSettings
         scanner.Scan();
 
         int recognized = 0;
+        bool invalidEscape = false;
         foreach (var entry in scanner.Entries)
         {
-            if (ApplyKeyValue(settings, entry.Section, entry.Key, entry.Raw)) recognized++;
+            if (ApplyKeyValue(settings, entry.Section, entry.Key, entry.Raw, ref invalidEscape)) recognized++;
         }
 
         if (scanner.IsTruncated)
         {
             failure = "書き込み途中の内容の可能性があります（閉じていない配列・文字列）";
+            return false;
+        }
+        if (invalidEscape)
+        {
+            // 範囲外・サロゲートのコードポイント。例外にせず「解析失敗」として前回値を保持させる
+            failure = "文字列エスケープに不正なコードポイント（範囲外・サロゲート）があります";
             return false;
         }
         if (recognized == 0)
@@ -298,16 +306,20 @@ public sealed class RustyfilesSettings
         return true;
     }
 
-    /// <summary>1 エントリを設定へ反映する。既知のキーだったときだけ true を返す（未知のキー・セクションは無視）。</summary>
-    private static bool ApplyKeyValue(RustyfilesSettings s, string section, string key, string raw)
+    /// <summary>
+    /// 1 エントリを設定へ反映する。既知のキーだったときだけ true を返す（未知のキー・セクションは無視）。
+    /// <paramref name="invalidEscape"/> は、文字列エスケープに不正なコードポイントがあったときに立てる
+    /// （例外にせず解析全体を失敗させるため）。
+    /// </summary>
+    private static bool ApplyKeyValue(RustyfilesSettings s, string section, string key, string raw, ref bool invalidEscape)
     {
         switch (section)
         {
             case "":
                 switch (key)
                 {
-                    case "theme": s.Theme = ParseString(raw); return true;
-                    case "accent_color": s.AccentColor = ParseString(raw); return true;
+                    case "theme": s.Theme = ParseString(raw, ref invalidEscape); return true;
+                    case "accent_color": s.AccentColor = ParseString(raw, ref invalidEscape); return true;
                     case "background_opacity":
                         if (ParseDouble(raw, out var op)) s.BackgroundOpacity = Math.Clamp(op, 0, 1);
                         return true;
@@ -317,9 +329,9 @@ public sealed class RustyfilesSettings
                     case "files_first": if (ParseBool(raw, out var fif)) s.FilesFirst = fif; return true;
                     case "binary_prefixes": if (ParseBool(raw, out var bp)) s.BinaryPrefixes = bp; return true;
                     case "decimal_sizes": if (ParseBool(raw, out var ds)) s.DecimalSizes = ds; return true;
-                    case "date_format": s.DateFormat = ParseString(raw); return true;
-                    case "text_editor_path": s.TextEditorPath = ParseString(raw); return true;
-                    case "terminal_path": s.TerminalPath = ParseString(raw); return true;
+                    case "date_format": s.DateFormat = ParseString(raw, ref invalidEscape); return true;
+                    case "text_editor_path": s.TextEditorPath = ParseString(raw, ref invalidEscape); return true;
+                    case "terminal_path": s.TerminalPath = ParseString(raw, ref invalidEscape); return true;
                 }
                 return false;
 
@@ -340,7 +352,7 @@ public sealed class RustyfilesSettings
                     case "git_hash": if (ParseBool(raw, out b)) s.Columns.GitHash = b; return true;
                     case "name_width": if (ParseDouble(raw, out var d)) s.Columns.NameWidth = d; return true;
                     case "order":
-                        if (TryParseStringArray(raw, out var order)) s.Columns.Order = order;
+                        if (TryParseStringArray(raw, ref invalidEscape, out var order)) s.Columns.Order = order;
                         return true;
                     case "widths":
                         if (TryParseDoubleArray(raw, out var widths)) s.Columns.Widths = widths;
@@ -397,16 +409,16 @@ public sealed class RustyfilesSettings
     }
 
     /// <summary>文字列値をデコードする（クォートの種類と複数行文字列に対応）。</summary>
-    private static string ParseString(string raw)
+    private static string ParseString(string raw, ref bool invalidEscape)
     {
         if (raw.Length >= 6 && raw.StartsWith("\"\"\"", StringComparison.Ordinal) && raw.EndsWith("\"\"\"", StringComparison.Ordinal))
-            return DecodeEscapes(TrimMultilineString(raw[3..^3]));
+            return DecodeEscapes(TrimMultilineString(raw[3..^3]), ref invalidEscape);
         if (raw.Length >= 6 && raw.StartsWith("'''", StringComparison.Ordinal) && raw.EndsWith("'''", StringComparison.Ordinal))
             return TrimMultilineString(raw[3..^3]);
         if (raw.Length >= 2 && raw[0] == '\'' && raw[^1] == '\'')
             return raw[1..^1];
         if (raw.Length >= 2 && raw[0] == '"' && raw[^1] == '"')
-            return DecodeEscapes(raw[1..^1]);
+            return DecodeEscapes(raw[1..^1], ref invalidEscape);
         return raw;
     }
 
@@ -418,8 +430,13 @@ public sealed class RustyfilesSettings
         return inner;
     }
 
-    /// <summary>基本文字列（ダブルクォート）のエスケープをデコードする。</summary>
-    private static string DecodeEscapes(string inner)
+    /// <summary>
+    /// 基本文字列（ダブルクォート）のエスケープをデコードする。
+    /// <paramref name="invalidEscape"/> は、Unicode エスケープが範囲外・サロゲート（スカラー値でない）
+    /// だったときに立てる。<c>\UFFFFFFFF</c> は int へ畳むと負になり、<c>char.ConvertFromUtf32</c> が
+    /// <see cref="ArgumentOutOfRangeException"/> を投げていた（例外ではなく解析失敗として扱う）。
+    /// </summary>
+    private static string DecodeEscapes(string inner, ref bool invalidEscape)
     {
         if (inner.IndexOf('\\') < 0) return inner;
 
@@ -446,26 +463,32 @@ public sealed class RustyfilesSettings
                 case 'f': sb.Append('\f'); i++; break;
                 case 'e': sb.Append('\u001B'); i++; break;
                 case 'u':
-                    if (TryReadHex(inner, i + 2, 4, out var code))
-                    {
-                        sb.Append((char)code);
-                        i += 5;
-                    }
-                    else
+                    if (!TryReadHex(inner, i + 2, 4, out var code))
                     {
                         sb.Append(c);   // 壊れたエスケープはそのまま残す
+                        break;
                     }
+                    i += 5;
+                    if (!IsUnicodeScalar(code))
+                    {
+                        invalidEscape = true;
+                        break;
+                    }
+                    sb.Append((char)code);
                     break;
                 case 'U':
-                    if (TryReadHex(inner, i + 2, 8, out var longCode) && longCode <= 0x10FFFF)
-                    {
-                        sb.Append(char.ConvertFromUtf32(longCode));
-                        i += 9;
-                    }
-                    else
+                    if (!TryReadHex(inner, i + 2, 8, out var longCode))
                     {
                         sb.Append(c);
+                        break;
                     }
+                    i += 9;
+                    if (!IsUnicodeScalar(longCode))
+                    {
+                        invalidEscape = true;
+                        break;
+                    }
+                    sb.Append(char.ConvertFromUtf32((int)longCode));
                     break;
                 case '\n':
                     // 行末のバックスラッシュ（複数行文字列の折り返し）: 改行と続く空白を捨てる
@@ -486,15 +509,23 @@ public sealed class RustyfilesSettings
         return sb.ToString();
     }
 
-    private static bool TryReadHex(string text, int start, int length, out int value)
+    /// <summary>
+    /// TOML / Unicode のスカラー値か。サロゲート（0xD800-0xDFFF）と 0x10FFFF 超は不正。
+    /// TOML はサロゲートを <c>\u</c> で書くことも許さない。
+    /// </summary>
+    private static bool IsUnicodeScalar(long code) =>
+        code >= 0 && code <= 0x10FFFF && !(code >= 0xD800 && code <= 0xDFFF);
+
+    /// <summary>16 進数を読む。桁あふれで負にならないよう long で畳む（\U は 8 桁あり得る）。</summary>
+    private static bool TryReadHex(string text, int start, int length, out long value)
     {
         value = 0;
-        if (start + length > text.Length) return false;
+        if (start < 0 || start + length > text.Length) return false;
         for (int i = 0; i < length; i++)
         {
             int digit = HexValue(text[start + i]);
             if (digit < 0) return false;
-            value = (value << 4) | digit;
+            value = (value << 4) | (uint)digit;
         }
         return true;
     }
@@ -508,7 +539,7 @@ public sealed class RustyfilesSettings
     };
 
     /// <summary>文字列配列をデコードする。配列の形でなければ false（既定値を壊さない）。</summary>
-    private static bool TryParseStringArray(string raw, out List<string> values)
+    private static bool TryParseStringArray(string raw, ref bool invalidEscape, out List<string> values)
     {
         values = new List<string>();
         if (!TryGetArrayInner(raw, out var inner)) return false;
@@ -517,7 +548,7 @@ public sealed class RustyfilesSettings
             var item = part.Trim();
             if (item.Length == 0) continue;
             if (item[0] is '[' or '{') continue;   // 入れ子の配列・インラインテーブルは対象外
-            var value = ParseString(item);
+            var value = ParseString(item, ref invalidEscape);
             if (value.Length > 0) values.Add(value);
         }
         return true;
@@ -1012,14 +1043,38 @@ public sealed class RustyfilesTagStore
         NextId = NextId,
     };
 
-    /// <summary>次に使うタグ ID（既存の最大 id + 1、定義が無ければ 1）。</summary>
-    public int NextTagId() => (Defs.Count == 0 ? 0 : Defs.Max(d => d.Id)) + 1;
+    /// <summary>
+    /// 次に使うタグ ID（既存の最大 id + 1、定義が無ければ 1）。
+    /// 最大 id が <see cref="int.MaxValue"/> のときは加算せず <see cref="int.MaxValue"/> を返す
+    /// （int で +1 すると 2147483648 が -2147483648 へ回り込み、next_id が負になる）。
+    /// </summary>
+    public int NextTagId()
+    {
+        // 計算は long で行い、上限へクランプする
+        long max = 0;
+        foreach (var def in Defs)
+        {
+            if (def is null) continue;
+            if (def.Id > max) max = def.Id;
+        }
+        return max >= int.MaxValue ? int.MaxValue : (int)max + 1;
+    }
 
     /// <summary>
-    /// next_id を「既存の最大 id + 1」に揃える。Rustyfiles は next_id を検証するため、
-    /// ずれた値を書き戻さないよう保存・読み込みの両方で正規化する。
+    /// next_id を「既存の最大 id + 1」に揃える（上限は <see cref="int.MaxValue"/>）。
+    /// Rustyfiles は next_id を検証するため、ずれた値を書き戻さないよう保存・読み込みの両方で正規化する。
     /// </summary>
     public void NormalizeNextId() => NextId = NextTagId();
+
+    /// <summary>まだ使っていないタグ id が残っているか（最大 id が int.MaxValue なら残っていない）。</summary>
+    public bool HasAvailableTagId()
+    {
+        foreach (var def in Defs)
+        {
+            if (def is not null && def.Id == int.MaxValue) return false;
+        }
+        return true;
+    }
 
     /// <summary>JSON を解析してストアを返す（解析できなければ空のストア）。</summary>
     public static RustyfilesTagStore ParseJson(string json) =>
@@ -1027,7 +1082,13 @@ public sealed class RustyfilesTagStore
 
     /// <summary>
     /// tags.json を解析する。JSON として読めない、または必須構造（オブジェクト・defs / items 配列・
-    /// 数値の id）を満たさないときは false を返す。呼び出し側は書き込みを中止してユーザーのタグを守ること。
+    /// 整数の id・整数の tags・正しい UTF-16 の文字列）を満たさないときは false を返す。
+    /// 呼び出し側は書き込みを中止してユーザーのタグを守ること。
+    /// <para>
+    /// 型の合わない値を黙って捨てるとタグを失う（例: <c>tags: [1, "2"]</c> の <c>"2"</c>）ため、
+    /// 読み飛ばさず「読めないファイル」として失敗させる。失敗理由は「どの項目が不正か」を
+    /// 1 行で返す（呼び出し側がそのままログに残す）。
+    /// </para>
     /// </summary>
     internal static bool TryParseJson(string json, out RustyfilesTagStore store, out string? failure)
     {
@@ -1057,103 +1118,174 @@ public sealed class RustyfilesTagStore
 
         using (document)
         {
-            var root = document.RootElement;
-            if (root.ValueKind != JsonValueKind.Object)
+            try
             {
-                failure = "ルートがオブジェクトではありません";
+                return TryParseRoot(document.RootElement, out store, out failure);
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or ArgumentException or FormatException)
+            {
+                // 想定外の形（数値の精度など）でも例外を UI へ漏らさず「読めないファイル」にする
+                store = Empty();
+                failure = $"tags.json の構造を読み取れません: {ex.Message}";
                 return false;
             }
+        }
+    }
 
-            var defs = new List<RustyfilesTagDef>();
-            var ids = new HashSet<int>();
-            if (TryGetProperty(root, "defs", out var defsElement))
+    /// <summary>ルート要素からストアを組み立てる。失敗理由は 1 行（どの項目が不正かを含む）で返す。</summary>
+    private static bool TryParseRoot(JsonElement root, out RustyfilesTagStore store, out string? failure)
+    {
+        store = Empty();
+        failure = null;
+        if (root.ValueKind != JsonValueKind.Object)
+        {
+            failure = "ルートがオブジェクトではありません";
+            return false;
+        }
+
+        var defs = new List<RustyfilesTagDef>();
+        var ids = new HashSet<int>();
+        if (TryGetProperty(root, "defs", out var defsElement))
+        {
+            if (defsElement.ValueKind != JsonValueKind.Array)
             {
-                if (defsElement.ValueKind != JsonValueKind.Array)
-                {
-                    failure = "defs が配列ではありません";
-                    return false;
-                }
-                foreach (var element in defsElement.EnumerateArray())
-                {
-                    if (element.ValueKind != JsonValueKind.Object)
-                    {
-                        failure = "defs の要素がオブジェクトではありません";
-                        return false;
-                    }
-                    if (!TryGetProperty(element, "id", out var idElement)
-                        || idElement.ValueKind != JsonValueKind.Number
-                        || !idElement.TryGetInt32(out int id))
-                    {
-                        failure = "defs の要素に整数の id がありません";
-                        return false;
-                    }
-                    if (!ids.Add(id))
-                    {
-                        failure = $"defs の id が重複しています（{id}）";
-                        return false;
-                    }
-                    if (!IsOptionalString(element, "name") || !IsOptionalString(element, "color"))
-                    {
-                        failure = $"defs（id={id}）の name / color が文字列ではありません";
-                        return false;
-                    }
-                    defs.Add(new RustyfilesTagDef
-                    {
-                        Id = id,
-                        // 名前は UI 言語ごとに変わる（日本語 UI なら「赤」等）。書かれている名前をそのまま保持する
-                        Name = ReadString(element, "name") ?? "",
-                        Color = ReadString(element, "color") is { Length: > 0 } color ? color : "#888888",
-                    });
-                }
+                failure = "defs が配列ではありません";
+                return false;
             }
-
-            var items = new List<RustyfilesTaggedItem>();
-            if (TryGetProperty(root, "items", out var itemsElement))
+            foreach (var element in defsElement.EnumerateArray())
             {
-                if (itemsElement.ValueKind != JsonValueKind.Array)
+                var index = defs.Count;
+                if (element.ValueKind != JsonValueKind.Object)
                 {
-                    failure = "items が配列ではありません";
+                    failure = $"defs[{index}] がオブジェクトではありません";
                     return false;
                 }
-                foreach (var element in itemsElement.EnumerateArray())
+                if (!TryGetProperty(element, "id", out var idElement)
+                    || idElement.ValueKind != JsonValueKind.Number
+                    || !idElement.TryGetInt32(out int id))
                 {
-                    if (element.ValueKind != JsonValueKind.Object)
+                    failure = $"defs[{index}] に整数の id がありません";
+                    return false;
+                }
+                if (!ids.Add(id))
+                {
+                    failure = $"defs[{index}] の id が重複しています（{id}）";
+                    return false;
+                }
+                if (!IsOptionalString(element, "name") || !IsOptionalString(element, "color"))
+                {
+                    failure = $"defs[{index}]（id={id}）の name / color が文字列ではありません";
+                    return false;
+                }
+
+                // 名前は UI 言語ごとに変わる（日本語 UI なら「赤」等）。書かれている名前をそのまま保持する
+                var name = ReadString(element, "name", out var invalidName) ?? "";
+                var written = ReadString(element, "color", out var invalidColor);
+                var color = written is { Length: > 0 } ? written : "#888888";
+                if (invalidName || invalidColor || HasLoneSurrogate(name) || HasLoneSurrogate(color))
+                {
+                    // 孤立サロゲートは System.Text.Json が書き出せず（保存時に例外）、
+                    // 上書きするとタグを失う。ここで「読めないファイル」として止める
+                    failure = $"defs[{index}]（id={id}）の name / color に孤立サロゲート（不正な UTF-16）が含まれています";
+                    return false;
+                }
+
+                defs.Add(new RustyfilesTagDef { Id = id, Name = name, Color = color });
+            }
+        }
+
+        var items = new List<RustyfilesTaggedItem>();
+        if (TryGetProperty(root, "items", out var itemsElement))
+        {
+            if (itemsElement.ValueKind != JsonValueKind.Array)
+            {
+                failure = "items が配列ではありません";
+                return false;
+            }
+            foreach (var element in itemsElement.EnumerateArray())
+            {
+                var index = items.Count;
+                if (element.ValueKind != JsonValueKind.Object)
+                {
+                    failure = $"items[{index}] がオブジェクトではありません";
+                    return false;
+                }
+                if (!IsOptionalString(element, "path"))
+                {
+                    failure = $"items[{index}] の path が文字列ではありません";
+                    return false;
+                }
+
+                var path = ReadString(element, "path", out var invalidPath) ?? "";
+                if (invalidPath || HasLoneSurrogate(path))
+                {
+                    failure = $"items[{index}] の path に孤立サロゲート（不正な UTF-16）が含まれています";
+                    return false;
+                }
+
+                var tagged = new RustyfilesTaggedItem { Path = path, Tags = new List<int>() };
+                if (TryGetProperty(element, "tags", out var tagsElement))
+                {
+                    if (tagsElement.ValueKind != JsonValueKind.Array)
                     {
-                        failure = "items の要素がオブジェクトではありません";
+                        failure = $"items[{index}] の tags が配列ではありません";
                         return false;
                     }
-                    if (!IsOptionalString(element, "path"))
+                    foreach (var tagElement in tagsElement.EnumerateArray())
                     {
-                        failure = "items の要素の path が文字列ではありません";
-                        return false;
-                    }
-                    var tagged = new RustyfilesTaggedItem
-                    {
-                        Path = ReadString(element, "path") ?? "",
-                        Tags = new List<int>(),
-                    };
-                    if (TryGetProperty(element, "tags", out var tagsElement))
-                    {
-                        if (tagsElement.ValueKind != JsonValueKind.Array)
+                        // 非整数を黙って捨てると、そのタグは表示されず解除もできなくなる。
+                        // 読み飛ばさず「読めないファイル」として読み取り専用にする（タグを失わない）
+                        if (tagElement.ValueKind != JsonValueKind.Number || !tagElement.TryGetInt32(out int tagId))
                         {
-                            failure = "items の要素の tags が配列ではありません";
+                            failure = $"items[{index}] の tags に整数でない値があります";
                             return false;
                         }
-                        foreach (var tagElement in tagsElement.EnumerateArray())
-                        {
-                            if (tagElement.ValueKind == JsonValueKind.Number && tagElement.TryGetInt32(out int tagId))
-                                tagged.Tags.Add(tagId);
-                        }
+                        tagged.Tags.Add(tagId);
                     }
-                    items.Add(tagged);
                 }
+                items.Add(tagged);
             }
-
-            // next_id は書かれている値に依存せず、常に「既存の最大 id + 1」へ揃える
-            store = new RustyfilesTagStore { Defs = defs, Items = items };
-            store.NormalizeNextId();
-            return true;
         }
+
+        // 同じパスの item が複数あると、索引（先頭優先）と SetTag（先頭のみ）で見えるタグが食い違う。
+        // 読み込み時に 1 件へ統合し、タグ id の和集合を持たせる（データを失わない）
+        store = new RustyfilesTagStore { Defs = defs, Items = MergeDuplicateItems(items) };
+        // next_id は書かれている値に依存せず、常に「既存の最大 id + 1」へ揃える
+        store.NormalizeNextId();
+        return true;
+    }
+
+    /// <summary>
+    /// 同じ <see cref="TagPath.Key"/> を持つ item を先頭の 1 件へ統合する。
+    /// パス文字列は先頭のもの、タグ id は初出順の和集合、という規則にして
+    /// <see cref="GetTagsForPath"/> / <see cref="GetPathsForTag"/> / <see cref="SetTag"/> / 索引を一致させる。
+    /// 空パスは「タグの対象外」なので統合しない。
+    /// </summary>
+    private static List<RustyfilesTaggedItem> MergeDuplicateItems(List<RustyfilesTaggedItem> items)
+    {
+        var merged = new List<RustyfilesTaggedItem>(items.Count);
+        var byKey = new Dictionary<string, RustyfilesTaggedItem>(StringComparer.Ordinal);
+        foreach (var item in items)
+        {
+            var key = TagPath.Key(item.Path);
+            if (key.Length == 0)
+            {
+                merged.Add(item);
+                continue;
+            }
+            if (!byKey.TryGetValue(key, out var first))
+            {
+                byKey[key] = item;
+                merged.Add(item);
+                continue;
+            }
+            if (item.Tags is null) continue;
+            foreach (var id in item.Tags)
+            {
+                if (!first.Tags.Contains(id)) first.Tags.Add(id);
+            }
+        }
+        return merged;
     }
 
     /// <summary>プロパティ名の大小を無視して値を取り出す（Rustyfiles 側の書式変更に耐える）。</summary>
@@ -1170,17 +1302,94 @@ public sealed class RustyfilesTagStore
         return false;
     }
 
-    /// <summary>文字列プロパティを読む（無い・文字列でないときは null）。</summary>
-    private static string? ReadString(JsonElement element, string name) =>
-        TryGetProperty(element, name, out var value) && value.ValueKind == JsonValueKind.String
-            ? value.GetString()
-            : null;
+    /// <summary>
+    /// 文字列プロパティを読む（無い・文字列でないときは null）。
+    /// <paramref name="invalidUtf16"/> は、孤立サロゲートのため JSON から文字列として取り出せなかったときに立てる
+    /// （<see cref="JsonElement.GetString"/> は例外を投げるため、項目ごとの理由を返せるようにする）。
+    /// </summary>
+    private static string? ReadString(JsonElement element, string name, out bool invalidUtf16)
+    {
+        invalidUtf16 = false;
+        if (!TryGetProperty(element, name, out var value) || value.ValueKind != JsonValueKind.String) return null;
+        try
+        {
+            return value.GetString();
+        }
+        catch (InvalidOperationException)
+        {
+            // 孤立サロゲートを含む文字列
+            invalidUtf16 = true;
+            return null;
+        }
+    }
 
     /// <summary>省略は許すが、あるのに文字列でないものは構造の破損として扱う。</summary>
     private static bool IsOptionalString(JsonElement element, string name) =>
         !TryGetProperty(element, name, out var value) || value.ValueKind == JsonValueKind.String;
 
     public string ToJson() => JsonSerializer.Serialize(this, JsonOptions);
+
+    /// <summary>
+    /// このストアに、UTF-8 / JSON として書き出せない文字列（孤立サロゲート）が含まれるか。
+    /// 読み込み時に弾いているが、呼び出し側が直接組み立てた場合の保険。
+    /// </summary>
+    internal bool HasUnwritableText()
+    {
+        foreach (var def in Defs)
+        {
+            if (def is null) continue;
+            if (HasLoneSurrogate(def.Name) || HasLoneSurrogate(def.Color)) return true;
+        }
+        foreach (var item in Items)
+        {
+            if (item is null) continue;
+            if (HasLoneSurrogate(item.Path)) return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// JSON への直列化を試みる。孤立サロゲートなど書けない内容のときは例外を投げず false を返す
+    /// （保存経路は false を「保存失敗」として扱い、既存のファイルを 1 バイトも変えない）。
+    /// </summary>
+    public bool TryToJson([NotNullWhen(true)] out string? json)
+    {
+        json = null;
+        if (HasUnwritableText()) return false;
+        try
+        {
+            json = JsonSerializer.Serialize(this, JsonOptions);
+            return true;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ArgumentException)
+        {
+            // エンコーダが書けない文字（孤立サロゲート等）を検出したとき
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 孤立サロゲート（不正な UTF-16）を含むか。正しいサロゲートペアは含まない扱い。
+    /// System.Text.Json は孤立サロゲートを含む文字列を書き出せず例外になるため、読み書きの両方で使う。
+    /// </summary>
+    internal static bool HasLoneSurrogate(string? text)
+    {
+        if (string.IsNullOrEmpty(text)) return false;
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            if (char.IsHighSurrogate(c))
+            {
+                if (i + 1 >= text.Length || !char.IsLowSurrogate(text[i + 1])) return true;
+                i++;   // 正しいペアはまとめて飛ばす
+            }
+            else if (char.IsLowSurrogate(c))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
 
     /// <summary>
     /// 指定パスに一致する item を返す（重複 Key は最初の 1 件を優先）。
@@ -1277,12 +1486,21 @@ public sealed class RustyfilesTagStore
     /// <summary>
     /// 新しいタグ定義を追加する。id は既存の最大 +1（定義が無ければ 1）で、
     /// next_id もその直後へ揃える（Rustyfiles の next_id 検証に合わせる）。
+    /// <para>
+    /// 既存の最大 id が <see cref="int.MaxValue"/> に達していて新しい id が無いときは、
+    /// 壊れた id（負値）を書かずに null を返す。呼び出し側は「タグを作成できませんでした」として扱うこと。
+    /// </para>
     /// </summary>
-    public RustyfilesTagDef AddTagDef(string name, string color)
+    public RustyfilesTagDef? AddTagDef(string name, string color)
     {
-        var def = new RustyfilesTagDef { Id = NextTagId(), Name = name.Trim(), Color = color };
+        // 追加できる id が無い。ここで NextTagId() をそのまま使うと int.MaxValue + 1 が負へ回り込む
+        if (!HasAvailableTagId()) return null;
+
+        var id = NextTagId();
+        var def = new RustyfilesTagDef { Id = id, Name = name.Trim(), Color = color };
         Defs.Add(def);
-        NextId = def.Id + 1;
+        // id が int.MaxValue のときは +1 できない（next_id を負にしない）
+        NextId = id >= int.MaxValue ? int.MaxValue : id + 1;
         return def;
     }
 }

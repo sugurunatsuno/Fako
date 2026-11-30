@@ -119,8 +119,8 @@ public sealed class RustyfilesIntegrationTests
     {
         // 既定タグは捏造しない（Rustyfiles がタグを作るまで tags.json は存在しない）ため、空から始める
         var store = RustyfilesTagStore.Empty();
-        var work = store.AddTagDef("Work", "#14B8A6");
-        var home = store.AddTagDef("Home", "#22C55E");
+        var work = store.AddTagDef("Work", "#14B8A6")!;
+        var home = store.AddTagDef("Home", "#22C55E")!;
         Assert.Equal(1, work.Id);
         Assert.Equal(2, home.Id);
         Assert.Equal(3, store.NextId);

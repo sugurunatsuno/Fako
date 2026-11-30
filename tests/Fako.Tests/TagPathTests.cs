@@ -87,7 +87,7 @@ public sealed class TagPathTests
     public void SetTag_StoresCanonicalizedPathForNewItem()
     {
         var store = RustyfilesTagStore.Empty();
-        var def = store.AddTagDef("赤", "#EF4444");
+        var def = store.AddTagDef("赤", "#EF4444")!;
 
         Assert.True(store.SetTag("C:/Docs/./sub/../a.txt", def.Id, assign: true));
 
@@ -99,7 +99,7 @@ public sealed class TagPathTests
     public void SetTag_SameFileInThreeSpellings_AddsOnlyOneItem()
     {
         var store = RustyfilesTagStore.Empty();
-        var def = store.AddTagDef("赤", "#EF4444");
+        var def = store.AddTagDef("赤", "#EF4444")!;
 
         Assert.True(store.SetTag(@"C:\Docs\a.txt", def.Id, assign: true));
         Assert.False(store.SetTag(@"c:\docs\A.TXT", def.Id, assign: true));        // 既に付いている
@@ -123,8 +123,8 @@ public sealed class TagPathTests
     public void SetTag_DoesNotRewriteExistingItemPath()
     {
         var store = RustyfilesTagStore.Empty();
-        var red = store.AddTagDef("赤", "#EF4444");
-        var blue = store.AddTagDef("青", "#3B82F6");
+        var red = store.AddTagDef("赤", "#EF4444")!;
+        var blue = store.AddTagDef("青", "#3B82F6")!;
 
         Assert.True(store.SetTag(@"c:\docs\A.TXT", red.Id, assign: true));
         var stored = Assert.Single(store.Items).Path;
@@ -144,7 +144,7 @@ public sealed class TagPathTests
     public void GetPathsForTag_CollapsesSpellingVariantsToFirstStoredPath()
     {
         var store = RustyfilesTagStore.Empty();
-        var def = store.AddTagDef("赤", "#EF4444");
+        var def = store.AddTagDef("赤", "#EF4444")!;
 
         // 既存の tags.json に表記違いで 3 件並んでいる状態を作る
         store.Items.Add(new RustyfilesTaggedItem { Path = @"C:\Docs\a.txt", Tags = new List<int> { def.Id } });
@@ -159,7 +159,7 @@ public sealed class TagPathTests
     public void CorruptItems_EmptyPathAndDuplicateKeys_DoNotThrow()
     {
         var store = RustyfilesTagStore.Empty();
-        var def = store.AddTagDef("赤", "#EF4444");
+        var def = store.AddTagDef("赤", "#EF4444")!;
 
         store.Items.Add(new RustyfilesTaggedItem { Path = "", Tags = new List<int> { def.Id } });
         store.Items.Add(new RustyfilesTaggedItem { Path = @"C:\Docs\a.txt", Tags = new List<int> { def.Id } });
