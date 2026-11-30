@@ -555,8 +555,11 @@ internal static class RustyfilesBridge
     /// <summary>
     /// 指定パスに付いている Rustyfiles タグ一覧を返す。読み取りだけなので公開中のインスタンスを
     /// そのまま使う（copy-on-write により、公開後のインスタンスは別スレッドから書き換わらない）。
-    /// 同じ塊（フォルダー 1 回分など）で多数のパスを引く場合は、<paramref name="snapshot"/> に
-    /// 1 回だけ取った <see cref="LoadTagsSnapshot"/> を渡すと、呼び出しごとの読み出しを省ける。
+    /// <para>
+    /// この呼び出しは 1 回ごとにストア全件のパスを正規化する。一覧のように多数のパスを引くときは
+    /// 繰り返さず、<see cref="RustyfilesTagIndex.FromStore"/> で 1 個だけ索引を作って引くこと。
+    /// <paramref name="snapshot"/> は単発の呼び出しで読み出し回数だけを減らしたいときに使う。
+    /// </para>
     /// </summary>
     /// <param name="snapshot">呼び出し側で 1 回だけ取ったタグストアの複製（省略時は公開中のストア）。</param>
     public static List<RustyfilesTagDef> GetTagsForPath(string path, RustyfilesTagStore? snapshot = null) =>

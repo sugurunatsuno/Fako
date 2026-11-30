@@ -33,6 +33,8 @@ public partial class FenceWindow
         public required bool[] Fetched { get; init; }
         public required int IconPx { get; init; }
         public required string PageId { get; init; }
+        /// <summary>この一覧を作ったときのタグ索引（アイコンだけ取り直すときも同じ照合を使う）。</summary>
+        public required RustyfilesTagIndex? TagsIndex { get; init; }
         /// <summary>この一覧だけのための中断トークン（一覧本体のタスクより長生きする）。</summary>
         public required CancellationTokenSource Cts { get; init; }
         public bool Busy { get; set; }
@@ -87,17 +89,24 @@ public partial class FenceWindow
 
             _portalMissing = portalMissing;
 
+            // タグ照合の索引は一覧 1 回につき 1 個だけ作る。パスの正規化をここでまとめて済ませるので、
+            // 各チャンクの CreateItem は辞書引き 1 回になり、ファイルごとのストア全件走査が起きない。
+            RustyfilesTagIndex? tagsIndex = null;
+            if (paths.Count > 0)
+            {
+                tagsIndex = await Task.Run(
+                    () => RustyfilesTagIndex.FromStore(RustyfilesBridge.LoadTagsSnapshot()), ct).ConfigureAwait(true);
+                if (IsStale(cts, pageId)) return;
+            }
+
             var loaded = new List<FenceItem>(paths.Count);
+            var index = tagsIndex;
             for (int i = 0; i < paths.Count; i += MetaChunkSize)
             {
                 var chunk = paths.GetRange(i, Math.Min(MetaChunkSize, paths.Count - i));
                 var batch = await ShellListingWorker.InvokeAsync(
-                    () =>
-                    {
-                        // 背景スレッドなので、UI スレッドが差し替えるタグストアは塊ごとに 1 回だけ複製して使い回す
-                        var tags = RustyfilesBridge.LoadTagsSnapshot();
-                        return chunk.Select(p => ShellIcons.CreateItem(p, 0, includeGit, includeGitCommit, tags)).ToList();
-                    }, ct).ConfigureAwait(true);
+                    () => chunk.Select(p => ShellIcons.CreateItem(p, 0, includeGit, includeGitCommit, index)).ToList(),
+                    ct).ConfigureAwait(true);
                 if (IsStale(cts, pageId)) return;
                 loaded.AddRange(batch);
             }
@@ -113,6 +122,7 @@ public partial class FenceWindow
                 Fetched = ordered.Select(i => i.Icon is not null).ToArray(),
                 IconPx = iconPx,
                 PageId = pageId,
+                TagsIndex = tagsIndex,
                 Cts = new CancellationTokenSource(),
             };
             QueueVisibleIcons();
@@ -199,7 +209,7 @@ public partial class FenceWindow
             try
             {
                 icons = await ShellListingWorker.InvokeAsync(
-                    () => targets.Select(t => ShellIcons.CreateItem(t.Path, state.IconPx).Icon).ToArray(),
+                    () => targets.Select(t => ShellIcons.CreateItem(t.Path, state.IconPx, tagsIndex: state.TagsIndex).Icon).ToArray(),
                     token).ConfigureAwait(true);
             }
             catch (OperationCanceledException)
