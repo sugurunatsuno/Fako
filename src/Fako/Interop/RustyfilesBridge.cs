@@ -14,8 +14,17 @@ internal static class RustyfilesBridge
     private static readonly object Gate = new();
     private static DateTime _settingsStamp;
     private static RustyfilesSettings? _settingsCache;
+    private static string? _lastSettingsFailure;
     private static DateTime _tagsStamp;
     private static RustyfilesTagStore? _tagsCache;
+
+    // Rustyfiles が settings.toml を書き込んでいる最中に読むと、共有違反や途中までの内容になる。
+    // 数回だけ短く待って読み直す（体感を損なわない範囲に留める）。
+    private const int SettingsReadAttempts = 3;
+    private static readonly int[] SettingsReadDelaysMs = { 20, 45 };
+
+    /// <summary>テスト用: settings.toml のパスを差し替える（null で実際の %APPDATA% に戻す）。</summary>
+    internal static string? SettingsPathOverride { get; set; }
 
     public static string RoamingDir =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "rustyfiles");
@@ -23,7 +32,7 @@ internal static class RustyfilesBridge
     public static string LocalDir =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "rustyfiles");
 
-    public static string SettingsPath => Path.Combine(RoamingDir, "settings.toml");
+    public static string SettingsPath => SettingsPathOverride ?? Path.Combine(RoamingDir, "settings.toml");
     public static string TagsPath => Path.Combine(RoamingDir, "tags.json");
 
     /// <summary>インストール済みの rustyfiles.exe パス。見つからなければ null。</summary>
@@ -46,25 +55,83 @@ internal static class RustyfilesBridge
             var path = SettingsPath;
             if (!File.Exists(path))
             {
+                // ファイルが無いときだけ新規に既定値を返す
                 _settingsCache ??= new RustyfilesSettings();
                 return _settingsCache;
             }
+
             var stamp = File.GetLastWriteTimeUtc(path);
             if (_settingsCache is not null && stamp == _settingsStamp)
                 return _settingsCache;
-            try
+
+            if (!TryReadSettingsText(path, out var text, out var readFailure))
             {
-                var text = File.ReadAllText(path, Encoding.UTF8);
-                _settingsCache = RustyfilesSettings.ParseToml(text);
-                _settingsStamp = stamp;
-            }
-            catch (Exception ex)
-            {
-                Log.Error("Rustyfiles の settings.toml を読み込めません", ex);
+                ReportSettingsFailure(path, stamp, readFailure);
                 _settingsCache ??= new RustyfilesSettings();
+                return _settingsCache;
             }
+
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                // Rustyfiles がまだ何も書いていない初期状態。ここだけは既定値で置き換えてよい
+                _settingsCache = new RustyfilesSettings();
+                _settingsStamp = stamp;
+                _lastSettingsFailure = null;
+                return _settingsCache;
+            }
+
+            if (!RustyfilesSettings.TryParseToml(text, out var settings, out var parseFailure))
+            {
+                // 途中まで読めた内容で既定値に置き換えない。_settingsStamp は更新せず次回再試行する
+                _settingsCache ??= new RustyfilesSettings();
+                ReportSettingsFailure(path, stamp, parseFailure);
+                return _settingsCache;
+            }
+
+            _settingsCache = settings;
+            _settingsStamp = stamp;
+            _lastSettingsFailure = null;
             return _settingsCache;
         }
+    }
+
+    /// <summary>
+    /// settings.toml を読む。書き込み中は共有違反になることがあるため、少し待って数回再試行する。
+    /// 読み取りには FileShare.ReadWrite を付け、書き込み中の排他を避ける。
+    /// </summary>
+    private static bool TryReadSettingsText(string path, out string text, out string? failure)
+    {
+        text = "";
+        failure = null;
+        for (int attempt = 0; attempt < SettingsReadAttempts; attempt++)
+        {
+            try
+            {
+                using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+                text = reader.ReadToEnd();
+                return true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                failure = ex.Message;
+                if (attempt < SettingsReadAttempts - 1)
+                    Thread.Sleep(SettingsReadDelaysMs[Math.Min(attempt, SettingsReadDelaysMs.Length - 1)]);
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// 読み取り失敗を記録する。同じ失敗（更新日時＋理由）が続く間はログを 1 回に抑えつつ、
+    /// 次回の呼び出しでは再試行させる（_settingsStamp は更新しない）。
+    /// </summary>
+    private static void ReportSettingsFailure(string path, DateTime stamp, string? reason)
+    {
+        var signature = $"{stamp.Ticks}|{reason}";
+        if (string.Equals(_lastSettingsFailure, signature, StringComparison.Ordinal)) return;
+        _lastSettingsFailure = signature;
+        Log.Info($"警告: Rustyfiles の settings.toml を読み取れないため、前回の設定を保持します: {reason} ({path})");
     }
 
     /// <summary>tags.json を読み込む（存在しなければ標準タグ定義を返す）。</summary>
@@ -125,7 +192,7 @@ internal static class RustyfilesBridge
 
     public static void InvalidateSettingsCache()
     {
-        lock (Gate) { _settingsCache = null; _settingsStamp = default; }
+        lock (Gate) { _settingsCache = null; _settingsStamp = default; _lastSettingsFailure = null; }
     }
 
     /// <summary>指定パスに付いている Rustyfiles タグ一覧を返す。</summary>

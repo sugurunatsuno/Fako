@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.IO;
+using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -247,120 +248,133 @@ public sealed class RustyfilesSettings
     public RustyfilesColumnSettings Columns { get; set; } = new();
     public RustyfilesMenuSettings Menu { get; set; } = new();
 
-    /// <summary>TOML テキストをパースして RustyfilesSettings を返す。</summary>
-    public static RustyfilesSettings ParseToml(string content)
+    /// <summary>TOML テキストをパースして RustyfilesSettings を返す（解析できなければ既定値）。</summary>
+    public static RustyfilesSettings ParseToml(string content) =>
+        TryParseToml(content, out var settings) ? settings : new RustyfilesSettings();
+
+    /// <summary>
+    /// TOML テキストを解析する。読み切れて既知キーが 1 件以上あったときだけ true を返す。
+    /// 空・途中で切れている・既知キーが無い（書式変更）のときは false。
+    /// </summary>
+    internal static bool TryParseToml(string content, out RustyfilesSettings settings) =>
+        TryParseToml(content, out settings, out _);
+
+    /// <summary>解析の成否に加えて、失敗した理由も返す版（呼び出し側のログ用）。</summary>
+    internal static bool TryParseToml(string content, out RustyfilesSettings settings, out string? failure)
     {
-        var s = new RustyfilesSettings();
-        if (string.IsNullOrWhiteSpace(content)) return s;
-
-        string section = "";
-        var lines = content.Replace("\r\n", "\n").Split('\n');
-        for (int i = 0; i < lines.Length; i++)
+        settings = new RustyfilesSettings();
+        failure = null;
+        if (string.IsNullOrWhiteSpace(content))
         {
-            var line = StripComment(lines[i]).Trim();
-            if (line.Length == 0) continue;
-            if (line.StartsWith('[') && line.EndsWith(']'))
-            {
-                section = line[1..^1].Trim().ToLowerInvariant();
-                continue;
-            }
-            int eq = line.IndexOf('=');
-            if (eq <= 0) continue;
-
-            var key = line[..eq].Trim().ToLowerInvariant();
-            var rawVal = line[(eq + 1)..].Trim();
-
-            // 複数行配列を連結する
-            while (rawVal.StartsWith('[') && !rawVal.EndsWith(']') && i + 1 < lines.Length)
-            {
-                i++;
-                rawVal += " " + StripComment(lines[i]).Trim();
-            }
-
-            ApplyKeyValue(s, section, key, rawVal);
+            failure = "内容が空です";
+            return false;
         }
-        return s;
+
+        var scanner = new RustyfilesTomlScanner(content);
+        scanner.Scan();
+
+        int recognized = 0;
+        foreach (var entry in scanner.Entries)
+        {
+            if (ApplyKeyValue(settings, entry.Section, entry.Key, entry.Raw)) recognized++;
+        }
+
+        if (scanner.IsTruncated)
+        {
+            failure = "書き込み途中の内容の可能性があります（閉じていない配列・文字列）";
+            return false;
+        }
+        if (recognized == 0)
+        {
+            failure = "既知のキーが 1 件もありません（書式が変わった可能性）";
+            return false;
+        }
+        return true;
     }
 
-    private static string StripComment(string line)
+    /// <summary>1 エントリを設定へ反映する。既知のキーだったときだけ true を返す（未知のキー・セクションは無視）。</summary>
+    private static bool ApplyKeyValue(RustyfilesSettings s, string section, string key, string raw)
     {
-        bool inDouble = false, inSingle = false;
-        for (int i = 0; i < line.Length; i++)
+        switch (section)
         {
-            char c = line[i];
-            if (c == '"' && !inSingle && (i == 0 || line[i - 1] != '\\')) inDouble = !inDouble;
-            else if (c == '\'' && !inDouble) inSingle = !inSingle;
-            else if (c == '#' && !inDouble && !inSingle) return line[..i];
-        }
-        return line;
-    }
+            case "":
+                switch (key)
+                {
+                    case "theme": s.Theme = ParseString(raw); return true;
+                    case "accent_color": s.AccentColor = ParseString(raw); return true;
+                    case "backdrop": s.Backdrop = ParseString(raw); return true;
+                    case "background_opacity":
+                        if (ParseDouble(raw, out var op)) s.BackgroundOpacity = Math.Clamp(op, 0, 1);
+                        return true;
+                    case "compact_items": if (ParseBool(raw, out var ci)) s.CompactItems = ci; return true;
+                    case "row_selection_box": if (ParseBool(raw, out var rsb)) s.RowSelectionBox = rsb; return true;
+                    case "show_extensions": if (ParseBool(raw, out var se)) s.ShowExtensions = se; return true;
+                    case "show_hidden": if (ParseBool(raw, out var sh)) s.ShowHidden = sh; return true;
+                    case "show_dot_files": if (ParseBool(raw, out var sdf)) s.ShowDotFiles = sdf; return true;
+                    case "show_system_files": if (ParseBool(raw, out var ssf)) s.ShowSystemFiles = ssf; return true;
+                    case "folders_first": if (ParseBool(raw, out var ff)) s.FoldersFirst = ff; return true;
+                    case "files_first": if (ParseBool(raw, out var fif)) s.FilesFirst = fif; return true;
+                    case "binary_prefixes": if (ParseBool(raw, out var bp)) s.BinaryPrefixes = bp; return true;
+                    case "decimal_sizes": if (ParseBool(raw, out var ds)) s.DecimalSizes = ds; return true;
+                    case "date_format": s.DateFormat = ParseString(raw); return true;
+                    case "text_editor_path": s.TextEditorPath = ParseString(raw); return true;
+                    case "terminal_path": s.TerminalPath = ParseString(raw); return true;
+                }
+                return false;
 
-    private static void ApplyKeyValue(RustyfilesSettings s, string section, string key, string raw)
-    {
-        if (section == "")
-        {
-            switch (key)
-            {
-                case "theme": s.Theme = ParseString(raw); break;
-                case "accent_color": s.AccentColor = ParseString(raw); break;
-                case "backdrop": s.Backdrop = ParseString(raw); break;
-                case "background_opacity": if (ParseDouble(raw, out var op)) s.BackgroundOpacity = Math.Clamp(op, 0, 1); break;
-                case "compact_items": if (ParseBool(raw, out var ci)) s.CompactItems = ci; break;
-                case "row_selection_box": if (ParseBool(raw, out var rsb)) s.RowSelectionBox = rsb; break;
-                case "show_extensions": if (ParseBool(raw, out var se)) s.ShowExtensions = se; break;
-                case "show_hidden": if (ParseBool(raw, out var sh)) s.ShowHidden = sh; break;
-                case "show_dot_files": if (ParseBool(raw, out var sdf)) s.ShowDotFiles = sdf; break;
-                case "show_system_files": if (ParseBool(raw, out var ssf)) s.ShowSystemFiles = ssf; break;
-                case "folders_first": if (ParseBool(raw, out var ff)) s.FoldersFirst = ff; break;
-                case "files_first": if (ParseBool(raw, out var fif)) s.FilesFirst = fif; break;
-                case "binary_prefixes": if (ParseBool(raw, out var bp)) s.BinaryPrefixes = bp; break;
-                case "decimal_sizes": if (ParseBool(raw, out var ds)) s.DecimalSizes = ds; break;
-                case "date_format": s.DateFormat = ParseString(raw); break;
-                case "text_editor_path": s.TextEditorPath = ParseString(raw); break;
-                case "terminal_path": s.TerminalPath = ParseString(raw); break;
-            }
-        }
-        else if (section == "columns")
-        {
-            bool b;
-            switch (key)
-            {
-                case "modified": if (ParseBool(raw, out b)) s.Columns.Modified = b; break;
-                case "created": if (ParseBool(raw, out b)) s.Columns.Created = b; break;
-                case "kind": if (ParseBool(raw, out b)) s.Columns.Kind = b; break;
-                case "size": if (ParseBool(raw, out b)) s.Columns.Size = b; break;
-                case "tags": if (ParseBool(raw, out b)) s.Columns.Tags = b; break;
-                case "sync": if (ParseBool(raw, out b)) s.Columns.Sync = b; break;
-                case "git": if (ParseBool(raw, out b)) s.Columns.Git = b; break;
-                case "git_message": if (ParseBool(raw, out b)) s.Columns.GitMessage = b; break;
-                case "git_author": if (ParseBool(raw, out b)) s.Columns.GitAuthor = b; break;
-                case "git_date": if (ParseBool(raw, out b)) s.Columns.GitDate = b; break;
-                case "git_hash": if (ParseBool(raw, out b)) s.Columns.GitHash = b; break;
-                case "name_width": if (ParseDouble(raw, out var d)) s.Columns.NameWidth = d; break;
-                case "order": s.Columns.Order = ParseStringArray(raw); break;
-                case "widths": s.Columns.Widths = ParseDoubleArray(raw); break;
-                case "extra_widths": s.Columns.ExtraWidths = ParseDoubleArray(raw); break;
-                case "git_widths": s.Columns.GitWidths = ParseDoubleArray(raw); break;
-            }
-        }
-        else if (section == "menu")
-        {
-            bool b;
-            switch (key)
-            {
-                case "compress": if (ParseBool(raw, out b)) s.Menu.Compress = b; break;
-                case "copy_path": if (ParseBool(raw, out b)) s.Menu.CopyPath = b; break;
-                case "create_shortcut": if (ParseBool(raw, out b)) s.Menu.CreateShortcut = b; break;
-                case "open_in_new_tab": if (ParseBool(raw, out b)) s.Menu.OpenInNewTab = b; break;
-                case "open_in_new_window": if (ParseBool(raw, out b)) s.Menu.OpenInNewWindow = b; break;
-                case "pin": if (ParseBool(raw, out b)) s.Menu.Pin = b; break;
-                case "prefer_classic_commands": if (ParseBool(raw, out b)) s.Menu.PreferClassicCommands = b; break;
-                case "send_to": if (ParseBool(raw, out b)) s.Menu.SendTo = b; break;
-                case "shelf": if (ParseBool(raw, out b)) s.Menu.Shelf = b; break;
-                case "shell_submenu": if (ParseBool(raw, out b)) s.Menu.ShellSubmenu = b; break;
-                case "tags": if (ParseBool(raw, out b)) s.Menu.Tags = b; break;
-                case "terminal": if (ParseBool(raw, out b)) s.Menu.Terminal = b; break;
-            }
+            case "columns":
+                bool b;
+                switch (key)
+                {
+                    case "modified": if (ParseBool(raw, out b)) s.Columns.Modified = b; return true;
+                    case "created": if (ParseBool(raw, out b)) s.Columns.Created = b; return true;
+                    case "kind": if (ParseBool(raw, out b)) s.Columns.Kind = b; return true;
+                    case "size": if (ParseBool(raw, out b)) s.Columns.Size = b; return true;
+                    case "tags": if (ParseBool(raw, out b)) s.Columns.Tags = b; return true;
+                    case "sync": if (ParseBool(raw, out b)) s.Columns.Sync = b; return true;
+                    case "git": if (ParseBool(raw, out b)) s.Columns.Git = b; return true;
+                    case "git_message": if (ParseBool(raw, out b)) s.Columns.GitMessage = b; return true;
+                    case "git_author": if (ParseBool(raw, out b)) s.Columns.GitAuthor = b; return true;
+                    case "git_date": if (ParseBool(raw, out b)) s.Columns.GitDate = b; return true;
+                    case "git_hash": if (ParseBool(raw, out b)) s.Columns.GitHash = b; return true;
+                    case "name_width": if (ParseDouble(raw, out var d)) s.Columns.NameWidth = d; return true;
+                    case "order":
+                        if (TryParseStringArray(raw, out var order)) s.Columns.Order = order;
+                        return true;
+                    case "widths":
+                        if (TryParseDoubleArray(raw, out var widths)) s.Columns.Widths = widths;
+                        return true;
+                    case "extra_widths":
+                        if (TryParseDoubleArray(raw, out var extraWidths)) s.Columns.ExtraWidths = extraWidths;
+                        return true;
+                    case "git_widths":
+                        if (TryParseDoubleArray(raw, out var gitWidths)) s.Columns.GitWidths = gitWidths;
+                        return true;
+                }
+                return false;
+
+            case "menu":
+                bool mb;
+                switch (key)
+                {
+                    case "compress": if (ParseBool(raw, out mb)) s.Menu.Compress = mb; return true;
+                    case "copy_path": if (ParseBool(raw, out mb)) s.Menu.CopyPath = mb; return true;
+                    case "create_shortcut": if (ParseBool(raw, out mb)) s.Menu.CreateShortcut = mb; return true;
+                    case "open_in_new_tab": if (ParseBool(raw, out mb)) s.Menu.OpenInNewTab = mb; return true;
+                    case "open_in_new_window": if (ParseBool(raw, out mb)) s.Menu.OpenInNewWindow = mb; return true;
+                    case "pin": if (ParseBool(raw, out mb)) s.Menu.Pin = mb; return true;
+                    case "prefer_classic_commands": if (ParseBool(raw, out mb)) s.Menu.PreferClassicCommands = mb; return true;
+                    case "send_to": if (ParseBool(raw, out mb)) s.Menu.SendTo = mb; return true;
+                    case "shelf": if (ParseBool(raw, out mb)) s.Menu.Shelf = mb; return true;
+                    case "shell_submenu": if (ParseBool(raw, out mb)) s.Menu.ShellSubmenu = mb; return true;
+                    case "tags": if (ParseBool(raw, out mb)) s.Menu.Tags = mb; return true;
+                    case "terminal": if (ParseBool(raw, out mb)) s.Menu.Terminal = mb; return true;
+                }
+                return false;
+
+            default:
+                // [[...]] セクションなど未知のセクションは読み飛ばす
+                return false;
         }
     }
 
@@ -372,58 +386,182 @@ public sealed class RustyfilesSettings
         return false;
     }
 
-    private static bool ParseDouble(string raw, out double val) =>
-        double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out val);
+    private static bool ParseDouble(string raw, out double val)
+    {
+        val = 0;
+        if (raw.Length == 0) return false;
+        // TOML は数値の桁区切りに '_' を許す（1_000 など）
+        var text = raw.IndexOf('_') >= 0 ? raw.Replace("_", "") : raw;
+        return double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out val);
+    }
 
+    /// <summary>文字列値をデコードする（クォートの種類と複数行文字列に対応）。</summary>
     private static string ParseString(string raw)
     {
+        if (raw.Length >= 6 && raw.StartsWith("\"\"\"", StringComparison.Ordinal) && raw.EndsWith("\"\"\"", StringComparison.Ordinal))
+            return DecodeEscapes(TrimMultilineString(raw[3..^3]));
+        if (raw.Length >= 6 && raw.StartsWith("'''", StringComparison.Ordinal) && raw.EndsWith("'''", StringComparison.Ordinal))
+            return TrimMultilineString(raw[3..^3]);
         if (raw.Length >= 2 && raw[0] == '\'' && raw[^1] == '\'')
             return raw[1..^1];
         if (raw.Length >= 2 && raw[0] == '"' && raw[^1] == '"')
-        {
-            var inner = raw[1..^1];
-            return inner.Replace(@"\\", @"\").Replace("\\\"", "\"");
-        }
+            return DecodeEscapes(raw[1..^1]);
         return raw;
     }
 
-    private static List<string> ParseStringArray(string raw)
+    /// <summary>複数行文字列の先頭にある改行 1 つを落とす（TOML の仕様）。</summary>
+    private static string TrimMultilineString(string inner)
     {
-        var list = new List<string>();
-        if (!raw.StartsWith('[') || !raw.EndsWith(']')) return list;
-        var inner = raw[1..^1].Trim();
-        if (inner.Length == 0) return list;
-        foreach (var part in SplitArrayItems(inner))
-        {
-            var item = ParseString(part.Trim());
-            if (item.Length > 0) list.Add(item);
-        }
-        return list;
+        if (inner.StartsWith("\r\n", StringComparison.Ordinal)) return inner[2..];
+        if (inner.StartsWith("\n", StringComparison.Ordinal)) return inner[1..];
+        return inner;
     }
 
-    private static List<double> ParseDoubleArray(string raw)
+    /// <summary>基本文字列（ダブルクォート）のエスケープをデコードする。</summary>
+    private static string DecodeEscapes(string inner)
     {
-        var list = new List<double>();
-        if (!raw.StartsWith('[') || !raw.EndsWith(']')) return list;
-        var inner = raw[1..^1].Trim();
-        if (inner.Length == 0) return list;
-        foreach (var part in SplitArrayItems(inner))
+        if (inner.IndexOf('\\') < 0) return inner;
+
+        var sb = new StringBuilder(inner.Length);
+        for (int i = 0; i < inner.Length; i++)
         {
-            if (ParseDouble(part.Trim(), out var d)) list.Add(d);
+            char c = inner[i];
+            if (c != '\\' || i + 1 >= inner.Length)
+            {
+                sb.Append(c);
+                continue;
+            }
+
+            char e = inner[i + 1];
+            switch (e)
+            {
+                case '\\': sb.Append('\\'); i++; break;
+                case '"': sb.Append('"'); i++; break;
+                case '\'': sb.Append('\''); i++; break;
+                case 'n': sb.Append('\n'); i++; break;
+                case 't': sb.Append('\t'); i++; break;
+                case 'r': sb.Append('\r'); i++; break;
+                case 'b': sb.Append('\b'); i++; break;
+                case 'f': sb.Append('\f'); i++; break;
+                case 'e': sb.Append('\u001B'); i++; break;
+                case 'u':
+                    if (TryReadHex(inner, i + 2, 4, out var code))
+                    {
+                        sb.Append((char)code);
+                        i += 5;
+                    }
+                    else
+                    {
+                        sb.Append(c);   // 壊れたエスケープはそのまま残す
+                    }
+                    break;
+                case 'U':
+                    if (TryReadHex(inner, i + 2, 8, out var longCode) && longCode <= 0x10FFFF)
+                    {
+                        sb.Append(char.ConvertFromUtf32(longCode));
+                        i += 9;
+                    }
+                    else
+                    {
+                        sb.Append(c);
+                    }
+                    break;
+                case '\n':
+                    // 行末のバックスラッシュ（複数行文字列の折り返し）: 改行と続く空白を捨てる
+                    i++;
+                    while (i + 1 < inner.Length && inner[i + 1] is ' ' or '\t' or '\r' or '\n') i++;
+                    break;
+                case '\r':
+                    // CRLF の折り返し
+                    i++;
+                    if (i + 1 < inner.Length && inner[i + 1] == '\n') i++;
+                    while (i + 1 < inner.Length && inner[i + 1] is ' ' or '\t' or '\r' or '\n') i++;
+                    break;
+                default:
+                    sb.Append(c);   // 未知のエスケープはそのまま残す
+                    break;
+            }
         }
-        return list;
+        return sb.ToString();
     }
 
+    private static bool TryReadHex(string text, int start, int length, out int value)
+    {
+        value = 0;
+        if (start + length > text.Length) return false;
+        for (int i = 0; i < length; i++)
+        {
+            int digit = HexValue(text[start + i]);
+            if (digit < 0) return false;
+            value = (value << 4) | digit;
+        }
+        return true;
+    }
+
+    private static int HexValue(char c) => c switch
+    {
+        >= '0' and <= '9' => c - '0',
+        >= 'a' and <= 'f' => c - 'a' + 10,
+        >= 'A' and <= 'F' => c - 'A' + 10,
+        _ => -1,
+    };
+
+    /// <summary>文字列配列をデコードする。配列の形でなければ false（既定値を壊さない）。</summary>
+    private static bool TryParseStringArray(string raw, out List<string> values)
+    {
+        values = new List<string>();
+        if (!TryGetArrayInner(raw, out var inner)) return false;
+        foreach (var part in SplitArrayItems(inner))
+        {
+            var item = part.Trim();
+            if (item.Length == 0) continue;
+            if (item[0] is '[' or '{') continue;   // 入れ子の配列・インラインテーブルは対象外
+            var value = ParseString(item);
+            if (value.Length > 0) values.Add(value);
+        }
+        return true;
+    }
+
+    /// <summary>数値配列をデコードする。配列の形でなければ false（既定値を壊さない）。</summary>
+    private static bool TryParseDoubleArray(string raw, out List<double> values)
+    {
+        values = new List<double>();
+        if (!TryGetArrayInner(raw, out var inner)) return false;
+        foreach (var part in SplitArrayItems(inner))
+        {
+            var item = part.Trim();
+            if (item.Length == 0) continue;
+            if (item[0] is '[' or '{') continue;
+            if (ParseDouble(item, out var d)) values.Add(d);
+        }
+        return true;
+    }
+
+    private static bool TryGetArrayInner(string raw, out string inner)
+    {
+        inner = "";
+        if (raw.Length < 2 || raw[0] != '[' || raw[^1] != ']') return false;
+        inner = raw[1..^1];
+        return true;
+    }
+
+    /// <summary>配列の中身をトップレベルのカンマで分割する（入れ子の配列・文字列内のカンマを尊重）。</summary>
     private static IEnumerable<string> SplitArrayItems(string inner)
     {
-        bool inDouble = false, inSingle = false;
+        int depth = 0;
         int start = 0;
         for (int i = 0; i < inner.Length; i++)
         {
             char c = inner[i];
-            if (c == '"' && !inSingle && (i == 0 || inner[i - 1] != '\\')) inDouble = !inDouble;
-            else if (c == '\'' && !inDouble) inSingle = !inSingle;
-            else if (c == ',' && !inDouble && !inSingle)
+            if (c == '"' || c == '\'')
+            {
+                int end = SkipString(inner, i);
+                if (end > i) i = end - 1;
+                continue;
+            }
+            if (c is '[' or '{') depth++;
+            else if (c is ']' or '}') depth--;
+            else if (c == ',' && depth == 0)
             {
                 yield return inner[start..i];
                 start = i + 1;
@@ -431,6 +569,370 @@ public sealed class RustyfilesSettings
         }
         if (start < inner.Length) yield return inner[start..];
     }
+
+    /// <summary>文字列リテラルを読み飛ばし、次の位置を返す。</summary>
+    private static int SkipString(string text, int start)
+    {
+        char quote = text[start];
+        for (int i = start + 1; i < text.Length; i++)
+        {
+            char c = text[i];
+            if (c == '\\' && quote == '"')
+            {
+                i++;
+                continue;
+            }
+            if (c == quote) return i + 1;
+        }
+        return text.Length;
+    }
+}
+
+/// <summary>settings.toml の 1 エントリ（セクション名・キー・値の生テキスト）。</summary>
+internal readonly struct RustyfilesTomlEntry
+{
+    public RustyfilesTomlEntry(string section, string key, string raw)
+    {
+        Section = section;
+        Key = key;
+        Raw = raw;
+    }
+
+    /// <summary>所属セクション（トップレベルは空文字）。`[[name]]` は "arrays:" 接頭辞を付けて区別する。</summary>
+    public string Section { get; }
+
+    /// <summary>小文字化したキー名。</summary>
+    public string Key { get; }
+
+    /// <summary>値の生テキスト（クォート・角括弧を含む）。</summary>
+    public string Raw { get; }
+}
+
+/// <summary>
+/// settings.toml を「行」ではなく「文字列・配列の構造」で走査する簡易 TOML スキャナ。
+/// 完全な TOML 実装ではなく、Rustyfiles が書き出す形式（フラットなキーと値、複数行配列、
+/// [[...]] セクション、シングル/ダブルクォート文字列）を安全に読み切ることだけを目的とする。
+/// </summary>
+internal sealed class RustyfilesTomlScanner
+{
+    private readonly string _text;
+    private readonly List<RustyfilesTomlEntry> _entries = new();
+    private int _pos;
+
+    public RustyfilesTomlScanner(string text) => _text = text ?? "";
+
+    public IReadOnlyList<RustyfilesTomlEntry> Entries => _entries;
+
+    /// <summary>
+    /// 読み取り途中で切れている疑い（閉じていない配列・文字列、値の無いキー）を検出したか。
+    /// Rustyfiles が settings.toml を書き込んでいる最中に読むと true になり得る。
+    /// </summary>
+    public bool IsTruncated { get; private set; }
+
+    public void Scan()
+    {
+        // UTF-8 BOM が残っていることがあるので落とす
+        if (!AtEnd && _text[_pos] == '\uFEFF') _pos++;
+
+        string section = "";
+        while (true)
+        {
+            SkipTrivia();
+            if (AtEnd) break;
+
+            if (Peek() == '[')
+            {
+                section = ReadHeader();
+                continue;
+            }
+            ReadKeyValue(section);
+        }
+    }
+
+    private bool AtEnd => _pos >= _text.Length;
+
+    private char Peek(int offset = 0) =>
+        _pos + offset < _text.Length ? _text[_pos + offset] : '\0';
+
+    /// <summary>空白・改行・コメントを読み飛ばす。</summary>
+    private void SkipTrivia()
+    {
+        while (!AtEnd)
+        {
+            char c = _text[_pos];
+            if (c is ' ' or '\t' or '\r' or '\n')
+            {
+                _pos++;
+                continue;
+            }
+            if (c == '#')
+            {
+                SkipToLineEnd();
+                continue;
+            }
+            break;
+        }
+    }
+
+    private void SkipToLineEnd()
+    {
+        while (!AtEnd && _text[_pos] != '\n') _pos++;
+    }
+
+    private void SkipInlineSpace()
+    {
+        while (!AtEnd && _text[_pos] is ' ' or '\t' or '\r') _pos++;
+    }
+
+    /// <summary>`[section]` / `[[array of tables]]` を読み、セクション名を返す。</summary>
+    private string ReadHeader()
+    {
+        _pos++;   // '['
+        bool arrayOfTables = false;
+        if (!AtEnd && Peek() == '[')
+        {
+            arrayOfTables = true;
+            _pos++;
+        }
+
+        var sb = new StringBuilder();
+        bool closed = false;
+        while (!AtEnd)
+        {
+            char c = _text[_pos];
+            if (c == ']')
+            {
+                if (arrayOfTables)
+                {
+                    if (Peek(1) == ']')
+                    {
+                        _pos += 2;
+                        closed = true;
+                        break;
+                    }
+                    sb.Append(c);   // 単独の ']' は名前の一部として扱う
+                    _pos++;
+                    continue;
+                }
+                _pos++;
+                closed = true;
+                break;
+            }
+            if (c is '\n' or '#') break;
+            sb.Append(c);
+            _pos++;
+        }
+
+        if (!closed)
+        {
+            IsTruncated = true;
+            SkipToLineEnd();
+        }
+
+        var name = sb.ToString().Trim().ToLowerInvariant();
+        return arrayOfTables ? "arrays:" + name : name;
+    }
+
+    private void ReadKeyValue(string section)
+    {
+        int keyStart = _pos;
+        while (!AtEnd)
+        {
+            char c = _text[_pos];
+            if (c is '=' or '\n' or '#') break;
+            _pos++;
+        }
+
+        if (AtEnd || Peek() != '=')
+        {
+            // 区切りの無い行は書き込み途中か壊れた行。既定値へは落とさず失敗扱いにする
+            IsTruncated = true;
+            SkipToLineEnd();
+            return;
+        }
+
+        var key = NormalizeKey(_text[keyStart.._pos]);
+        _pos++;   // '='
+        string raw = ReadValue(out bool hasValue);
+        if (key.Length == 0 || !hasValue) IsTruncated = true;
+        _entries.Add(new RustyfilesTomlEntry(section, key, raw));
+    }
+
+    private static string NormalizeKey(string key)
+    {
+        var trimmed = key.Trim();
+        if (trimmed.Length >= 2 && trimmed[0] == '"' && trimmed[^1] == '"')
+            return trimmed[1..^1].Trim().ToLowerInvariant();
+        if (trimmed.Length >= 2 && trimmed[0] == '\'' && trimmed[^1] == '\'')
+            return trimmed[1..^1].Trim().ToLowerInvariant();
+        return trimmed.ToLowerInvariant();
+    }
+
+    /// <summary>値を 1 つ読み、生テキストを返す。hasValue=false は値が無い＝途切れの疑い。</summary>
+    private string ReadValue(out bool hasValue)
+    {
+        SkipInlineSpace();
+        if (AtEnd)
+        {
+            hasValue = false;
+            return "";
+        }
+
+        char c = Peek();
+        if (c is '\n' or '\r' or '#')
+        {
+            hasValue = false;
+            return "";
+        }
+
+        hasValue = true;
+        if (c == '"') return Peek(1) == '"' && Peek(2) == '"' ? ReadMultilineString('"') : ReadQuoted('"');
+        if (c == '\'') return Peek(1) == '\'' && Peek(2) == '\'' ? ReadMultilineString('\'') : ReadQuoted('\'');
+        if (c == '[') return ReadArray();
+        if (c == '{') return ReadInlineTable();
+
+        // 裸の値（数値・真偽値・日付など）
+        int start = _pos;
+        while (!AtEnd && _text[_pos] is not ('\n' or '\r' or '#')) _pos++;
+        var bare = _text[start.._pos].Trim();
+        if (bare.Length == 0) hasValue = false;
+        return bare;
+    }
+
+    /// <summary>単一行のクォート文字列を読む（終端が無ければ途切れ扱い）。</summary>
+    private string ReadQuoted(char quote)
+    {
+        int start = _pos;
+        _pos++;   // 開きクォート
+        while (!AtEnd)
+        {
+            char c = _text[_pos];
+            if (c == '\\' && quote == '"')
+            {
+                _pos += 2;
+                continue;
+            }
+            if (c == '\n')
+            {
+                // 単一行文字列の途中で改行＝閉じ忘れ
+                IsTruncated = true;
+                break;
+            }
+            if (c == quote)
+            {
+                _pos++;
+                return _text[start.._pos];
+            }
+            _pos++;
+        }
+
+        IsTruncated = true;
+        _pos = Math.Min(_pos, _text.Length);
+        return _text[start.._pos];
+    }
+
+    /// <summary>複数行のクォート文字列を読む（終端が無ければ途切れ扱い）。</summary>
+    private string ReadMultilineString(char quote)
+    {
+        int start = _pos;
+        _pos += 3;   // 開きの 3 クォート
+        while (!AtEnd)
+        {
+            char c = _text[_pos];
+            if (c == '\\' && quote == '"')
+            {
+                _pos += 2;
+                continue;
+            }
+            if (c == quote && Peek(1) == quote && Peek(2) == quote)
+            {
+                _pos += 3;
+                return _text[start.._pos];
+            }
+            _pos++;
+        }
+
+        IsTruncated = true;
+        _pos = Math.Min(_pos, _text.Length);
+        return _text[start.._pos];
+    }
+
+    /// <summary>配列を読み、コメントを除いた生テキスト（角括弧込み）を返す。</summary>
+    private string ReadArray()
+    {
+        var sb = new StringBuilder();
+        sb.Append('[');
+        _pos++;
+        int depth = 1;
+        while (!AtEnd)
+        {
+            char c = _text[_pos];
+            if (c == '#')
+            {
+                SkipToLineEnd();
+                sb.Append(' ');
+                continue;
+            }
+            if (c is '"' or '\'')
+            {
+                sb.Append(ReadNestedString(c));
+                continue;
+            }
+            if (c is '[' or '{') depth++;
+            else if (c is ']' or '}')
+            {
+                depth--;
+                if (depth == 0)
+                {
+                    sb.Append(c);
+                    _pos++;
+                    return sb.ToString();
+                }
+            }
+            sb.Append(c);
+            _pos++;
+        }
+
+        IsTruncated = true;
+        return sb.ToString();
+    }
+
+    /// <summary>インラインテーブルを読む（中身は解釈せず生テキストのまま返す）。</summary>
+    private string ReadInlineTable()
+    {
+        var sb = new StringBuilder();
+        sb.Append('{');
+        _pos++;   // '{'
+        int depth = 1;
+        while (!AtEnd)
+        {
+            char c = _text[_pos];
+            if (c == '"' || c == '\'')
+            {
+                sb.Append(ReadNestedString(c));
+                continue;
+            }
+            if (c == '{') depth++;
+            else if (c == '}')
+            {
+                depth--;
+                if (depth == 0)
+                {
+                    _pos++;
+                    sb.Append('}');
+                    return sb.ToString();
+                }
+            }
+            sb.Append(c);
+            _pos++;
+        }
+
+        IsTruncated = true;
+        return sb.ToString();
+    }
+
+    private string ReadNestedString(char quote) =>
+        Peek(1) == quote && Peek(2) == quote ? ReadMultilineString(quote) : ReadQuoted(quote);
 }
 
 /// <summary>Rustyfiles の tags.json のタグ定義（TagDef）。</summary>
