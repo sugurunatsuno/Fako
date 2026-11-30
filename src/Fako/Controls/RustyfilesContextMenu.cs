@@ -343,6 +343,20 @@ internal static class RustyfilesContextMenu
         var store = RustyfilesBridge.LoadTags();
         var currentTags = store.GetTagsForPath(paths[0]).Select(t => t.Id).ToHashSet();
 
+        // タグが 1 件も無いのが正常な状態（Rustyfiles にまだタグを作っていない）。空のメニューにしない
+        if (store.Defs.Count == 0)
+        {
+            sub.Items.Add(new MenuItem
+            {
+                Header = RustyfilesBridge.TagsUnreadable
+                    ? "tags.json を読み取れません"
+                    : "タグがありません（フェンスの「タグ」から作成できます）",
+                IsEnabled = false,
+                Style = palette.ItemStyle,
+            });
+            return sub;
+        }
+
         foreach (var def in store.Defs)
         {
             bool assigned = currentTags.Contains(def.Id);

@@ -18,23 +18,29 @@
         </DockPanel>
 
         <DockPanel DockPanel.Dock="Bottom" Margin="0,10,0,0">
-            <Button DockPanel.Dock="Right" Content="新しいタグを追加" Margin="6,0,0,0" Click="OnAddNewTag" />
+            <Button x:Name="AddTagButton" DockPanel.Dock="Right" Content="新しいタグを追加" Margin="6,0,0,0" Click="OnAddNewTag" />
             <TextBox x:Name="NewTagNameBox" VerticalContentAlignment="Center" Padding="6,4"
+                     KeyDown="OnNewTagNameKeyDown"
                      ToolTip="新しいタグ名を入力" />
         </DockPanel>
 
-        <ListBox x:Name="TagList" MouseDoubleClick="OnTagDoubleClick" SelectionChanged="OnSelectionChanged">
-            <ListBox.ItemTemplate>
-                <DataTemplate>
-                    <DockPanel Margin="2,4">
-                        <TextBlock DockPanel.Dock="Right" Text="{Binding CountText}" Opacity="0.65"
-                                   FontSize="12" VerticalAlignment="Center" Margin="8,0,0,0" />
-                        <Ellipse DockPanel.Dock="Left" Width="12" Height="12" Fill="{Binding Color}"
-                                 VerticalAlignment="Center" Margin="0,0,10,0" />
-                        <TextBlock Text="{Binding Name}" VerticalAlignment="Center" FontWeight="SemiBold" />
-                    </DockPanel>
-                </DataTemplate>
-            </ListBox.ItemTemplate>
-        </ListBox>
+        <Grid>
+            <ListBox x:Name="TagList" MouseDoubleClick="OnTagDoubleClick" SelectionChanged="OnSelectionChanged">
+                <ListBox.ItemTemplate>
+                    <DataTemplate>
+                        <DockPanel Margin="2,4">
+                            <TextBlock DockPanel.Dock="Right" Text="{Binding CountText}" Opacity="0.65"
+                                       FontSize="12" VerticalAlignment="Center" Margin="8,0,0,0" />
+                            <Ellipse DockPanel.Dock="Left" Width="12" Height="12" Fill="{Binding Color}"
+                                     VerticalAlignment="Center" Margin="0,0,10,0" />
+                            <TextBlock Text="{Binding Name}" VerticalAlignment="Center" FontWeight="SemiBold" />
+                        </DockPanel>
+                    </DataTemplate>
+                </ListBox.ItemTemplate>
+            </ListBox>
+            <TextBlock x:Name="EmptyHint" TextWrapping="Wrap" HorizontalAlignment="Center" VerticalAlignment="Center"
+                       TextAlignment="Center" Opacity="0.7" Margin="24,0" Visibility="Collapsed"
+                       Text="Rustyfiles にタグがまだありません。下の入力欄から作成できます。" />
+        </Grid>
     </DockPanel>
 </Window>

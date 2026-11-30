@@ -117,21 +117,25 @@ public sealed class RustyfilesIntegrationTests
     [Fact]
     public void TagStore_AssignRemoveAndRoundTripJson()
     {
-        var store = RustyfilesTagStore.CreateDefault();
-        var custom = store.AddTagDef("Work", "#14B8A6");
-        Assert.True(custom.Id >= 8);
+        // 既定タグは捏造しない（Rustyfiles がタグを作るまで tags.json は存在しない）ため、空から始める
+        var store = RustyfilesTagStore.Empty();
+        var work = store.AddTagDef("Work", "#14B8A6");
+        var home = store.AddTagDef("Home", "#22C55E");
+        Assert.Equal(1, work.Id);
+        Assert.Equal(2, home.Id);
+        Assert.Equal(3, store.NextId);
 
         const string fileA = @"C:\Docs\plan.md";
         const string fileB = @"C:\Docs\notes.txt";
-        Assert.True(store.SetTag(fileA, 1, assign: true));
-        Assert.True(store.SetTag(fileA, custom.Id, assign: true));
-        Assert.True(store.SetTag(fileB, custom.Id, assign: true));
-        Assert.False(store.SetTag(fileA, 1, assign: true)); // duplicate no-op
+        Assert.True(store.SetTag(fileA, work.Id, assign: true));
+        Assert.True(store.SetTag(fileA, home.Id, assign: true));
+        Assert.True(store.SetTag(fileB, work.Id, assign: true));
+        Assert.False(store.SetTag(fileA, work.Id, assign: true)); // duplicate no-op
 
         var json = store.ToJson();
         var reloaded = RustyfilesTagStore.ParseJson(json);
 
-        var workPaths = reloaded.GetPathsForTag(custom.Id);
+        var workPaths = reloaded.GetPathsForTag(work.Id);
         Assert.Equal(2, workPaths.Count);
         Assert.Contains(fileA, workPaths);
         Assert.Contains(fileB, workPaths);
@@ -139,7 +143,7 @@ public sealed class RustyfilesIntegrationTests
         var tagsA = reloaded.GetTagsForPath(fileA);
         Assert.Equal(2, tagsA.Count);
 
-        Assert.True(reloaded.SetTag(fileA, 1, assign: false));
+        Assert.True(reloaded.SetTag(fileA, work.Id, assign: false));
         Assert.Single(reloaded.GetTagsForPath(fileA));
     }
 
