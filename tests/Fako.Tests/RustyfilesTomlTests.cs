@@ -11,6 +11,7 @@ namespace Fako.Tests;
 /// Rustyfiles の settings.toml 読み取り（手書き TOML パーサ）の退行防止テスト。
 /// 実ファイルの書式（BOM・行末コメント・複数行配列・シングルクォートの Windows パス）を模す。
 /// </summary>
+[Collection(RustyfilesTagBridgeCollection.Name)]
 public sealed class RustyfilesTomlTests
 {
     private readonly ITestOutputHelper _output;
@@ -196,9 +197,13 @@ public sealed class RustyfilesTomlTests
         var dir = TestTemp.CreateDirectory();
         var path = Path.Combine(dir, "settings.toml");
         var t0 = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        // 設定の読み込みには鮮度の猶予（250ms）がある。このテストは「更新日時が変わったら読み直す」
+        // ことを確かめるので、時計を手で進めて猶予を明示的に切らす（実時間に依存させない）。
+        long clock = 0;
         try
         {
             RustyfilesBridge.SettingsPathOverride = path;
+            RustyfilesBridge.SettingsClock = () => Volatile.Read(ref clock);
             RustyfilesBridge.InvalidateSettingsCache();
 
             WriteWithStamp(path, "theme = \"dark\"\ncompact_items = true\n[columns]\ncreated = true\n", t0);
@@ -209,13 +214,15 @@ public sealed class RustyfilesTomlTests
             // 書き込み中を模した内容（閉じていない複数行文字列）: 既定値で置き換えない
             var t1 = t0.AddSeconds(1);
             WriteWithStamp(path, "theme = \"\"\"\n書き込み途中\n", t1);
+            clock += RustyfilesBridge.SettingsCacheTtlTicks;
             var second = RustyfilesBridge.LoadSettings();
             Assert.Same(first, second);
             Assert.Equal("dark", second.Theme);
             Assert.True(second.Columns.Created);
 
-            // 失敗時に _settingsStamp を更新していないこと:
+            // 失敗時に更新日時を覚え直していないこと:
             // 同じ更新日時のまま中身だけ直れば、次回の呼び出しで読み直される
+            // （失敗した時点で猶予は切れているので、時計を進めなくても確認し直される）
             WriteWithStamp(path, "theme = \"light\"\n[columns]\nsize = false\n", t1);
             var third = RustyfilesBridge.LoadSettings();
             Assert.NotSame(second, third);
@@ -225,6 +232,7 @@ public sealed class RustyfilesTomlTests
             // 壊れた内容が続いても直前の値を保持し続ける
             var t2 = t0.AddSeconds(2);
             WriteWithStamp(path, "[columns]\nwidths = [\n 150,\n", t2);
+            clock += RustyfilesBridge.SettingsCacheTtlTicks;
             var fourth = RustyfilesBridge.LoadSettings();
             Assert.Same(third, fourth);
             Assert.Equal("light", fourth.Theme);
@@ -232,6 +240,7 @@ public sealed class RustyfilesTomlTests
         finally
         {
             RustyfilesBridge.SettingsPathOverride = null;
+            RustyfilesBridge.SettingsClock = null;
             RustyfilesBridge.InvalidateSettingsCache();
         }
     }

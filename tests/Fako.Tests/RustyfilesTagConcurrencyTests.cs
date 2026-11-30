@@ -9,9 +9,10 @@ using Xunit.Abstractions;
 namespace Fako.Tests;
 
 /// <summary>
-/// RustyfilesBridge のタグストアを共有するテストを直列化する。
-/// <see cref="RustyfilesBridge.TagsPathOverride"/> とキャッシュは静的状態なので、
-/// 並列に走ると別のテストの差し替えパスを読んでしまう。
+/// RustyfilesBridge のタグストア・設定キャッシュを共有するテストを直列化する。
+/// <see cref="RustyfilesBridge.TagsPathOverride"/> / <see cref="RustyfilesBridge.SettingsPathOverride"/> /
+/// <see cref="RustyfilesBridge.SettingsClock"/> とキャッシュは静的状態なので、
+/// 並列に走ると別のテストの差し替えパス・時計を読んでしまう。
 /// </summary>
 [CollectionDefinition(Name, DisableParallelization = true)]
 public sealed class RustyfilesTagBridgeCollection
