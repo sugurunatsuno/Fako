@@ -68,6 +68,22 @@ internal static class WatcherPolicy
         mode == FenceMode.Tag || (view == FenceView.Details && tagsColumnVisible);
 
     /// <summary>
+    /// <see cref="ShouldWatchTags(FenceMode, FenceView, bool)"/> と同じ規則だが、
+    /// タグ列の可視性を<b>必要になったときだけ</b>評価する版。
+    /// <para>
+    /// タグ列の可視性は Rustyfiles の settings.toml を読んで決まる（tags.json の書き込みと同じ
+    /// ロックを取る）ため、タグフェンス・詳細表示以外で評価すると、UI スレッドが書込の完了を
+    /// 待つ場面が生まれる。呼び出し側（監視を張る経路）はこちらを使い、判定に不要な読み取りを避ける。
+    /// </para>
+    /// </summary>
+    internal static bool ShouldWatchTags(FenceMode mode, FenceView view, Func<bool> tagsColumnVisible)
+    {
+        ArgumentNullException.ThrowIfNull(tagsColumnVisible);
+        if (mode == FenceMode.Tag) return true;   // タグフェンスは常に必要（可視性の評価も不要）
+        return view == FenceView.Details && tagsColumnVisible();
+    }
+
+    /// <summary>
     /// 同じディレクトリの監視指定を 1 つにまとめる（大文字小文字は区別しない）。
     /// 同じディレクトリが通常監視と絞り込み監視の両方で挙がったときは通常監視を優先する
     /// （ユーザーがそのフォルダーをポータルとして指定しているなら、中身の変化は全部見たい）。

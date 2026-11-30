@@ -1082,8 +1082,10 @@ public sealed class RustyfilesTagStore
 
     /// <summary>
     /// tags.json を解析する。JSON として読めない、または必須構造（オブジェクト・defs / items 配列・
-    /// 整数の id・整数の tags・正しい UTF-16 の文字列）を満たさないときは false を返す。
-    /// 呼び出し側は書き込みを中止してユーザーのタグを守ること。
+    /// 各 item の path（文字列）と tags（整数配列）・整数の id・正しい UTF-16 の文字列）を満たさない
+    /// ときは false を返す。defs / items / path / tags の<b>欠落</b>も「読めないファイル」として扱う
+    /// （他アプリが書き込み途中の内容を掴んだときに、欠落を「空」と解釈して全体を書き戻さないため）。
+    /// 呼び出し側は書き込みを中止してユーザーのタグを守ること（<c>next_id</c> は必須としない）。
     /// <para>
     /// 型の合わない値を黙って捨てるとタグを失う（例: <c>tags: [1, "2"]</c> の <c>"2"</c>）ため、
     /// 読み飛ばさず「読めないファイル」として失敗させる。失敗理由は「どの項目が不正か」を
@@ -1143,15 +1145,22 @@ public sealed class RustyfilesTagStore
             return false;
         }
 
+        // defs / items は必須。他アプリが書き込み途中の内容を掴んだときに、欠落を「空」と解釈して
+        // 全体を空ストアとして書き戻すとタグが消える。欠落は「読めないファイル」＝読み取り専用にする
+        if (!TryGetProperty(root, "defs", out var defsElement))
+        {
+            failure = "defs がありません（書き込み途中の可能性）";
+            return false;
+        }
+        if (defsElement.ValueKind != JsonValueKind.Array)
+        {
+            failure = "defs が配列ではありません";
+            return false;
+        }
+
         var defs = new List<RustyfilesTagDef>();
         var ids = new HashSet<int>();
-        if (TryGetProperty(root, "defs", out var defsElement))
         {
-            if (defsElement.ValueKind != JsonValueKind.Array)
-            {
-                failure = "defs が配列ではありません";
-                return false;
-            }
             foreach (var element in defsElement.EnumerateArray())
             {
                 var index = defs.Count;
@@ -1194,14 +1203,20 @@ public sealed class RustyfilesTagStore
             }
         }
 
-        var items = new List<RustyfilesTaggedItem>();
-        if (TryGetProperty(root, "items", out var itemsElement))
+        // items も必須（欠落を空と解釈して書き戻すと、他アプリが書いたタグを消す）
+        if (!TryGetProperty(root, "items", out var itemsElement))
         {
-            if (itemsElement.ValueKind != JsonValueKind.Array)
-            {
-                failure = "items が配列ではありません";
-                return false;
-            }
+            failure = "items がありません（書き込み途中の可能性）";
+            return false;
+        }
+        if (itemsElement.ValueKind != JsonValueKind.Array)
+        {
+            failure = "items が配列ではありません";
+            return false;
+        }
+
+        var items = new List<RustyfilesTaggedItem>();
+        {
             foreach (var element in itemsElement.EnumerateArray())
             {
                 var index = items.Count;
@@ -1210,7 +1225,13 @@ public sealed class RustyfilesTagStore
                     failure = $"items[{index}] がオブジェクトではありません";
                     return false;
                 }
-                if (!IsOptionalString(element, "path"))
+                // path / tags は各 item でも必須。欠落したまま書き戻すと、そのパスのタグを失う
+                if (!TryGetProperty(element, "path", out var pathElement))
+                {
+                    failure = $"items[{index}] に path がありません（書き込み途中の可能性）";
+                    return false;
+                }
+                if (pathElement.ValueKind != JsonValueKind.String)
                 {
                     failure = $"items[{index}] の path が文字列ではありません";
                     return false;
@@ -1223,25 +1244,28 @@ public sealed class RustyfilesTagStore
                     return false;
                 }
 
-                var tagged = new RustyfilesTaggedItem { Path = path, Tags = new List<int>() };
-                if (TryGetProperty(element, "tags", out var tagsElement))
+                if (!TryGetProperty(element, "tags", out var tagsElement))
                 {
-                    if (tagsElement.ValueKind != JsonValueKind.Array)
+                    failure = $"items[{index}] に tags がありません（書き込み途中の可能性）";
+                    return false;
+                }
+
+                var tagged = new RustyfilesTaggedItem { Path = path, Tags = new List<int>() };
+                if (tagsElement.ValueKind != JsonValueKind.Array)
+                {
+                    failure = $"items[{index}] の tags が配列ではありません";
+                    return false;
+                }
+                foreach (var tagElement in tagsElement.EnumerateArray())
+                {
+                    // 非整数を黙って捨てると、そのタグは表示されず解除もできなくなる。
+                    // 読み飛ばさず「読めないファイル」として読み取り専用にする（タグを失わない）
+                    if (tagElement.ValueKind != JsonValueKind.Number || !tagElement.TryGetInt32(out int tagId))
                     {
-                        failure = $"items[{index}] の tags が配列ではありません";
+                        failure = $"items[{index}] の tags に整数でない値があります";
                         return false;
                     }
-                    foreach (var tagElement in tagsElement.EnumerateArray())
-                    {
-                        // 非整数を黙って捨てると、そのタグは表示されず解除もできなくなる。
-                        // 読み飛ばさず「読めないファイル」として読み取り専用にする（タグを失わない）
-                        if (tagElement.ValueKind != JsonValueKind.Number || !tagElement.TryGetInt32(out int tagId))
-                        {
-                            failure = $"items[{index}] の tags に整数でない値があります";
-                            return false;
-                        }
-                        tagged.Tags.Add(tagId);
-                    }
+                    tagged.Tags.Add(tagId);
                 }
                 items.Add(tagged);
             }

@@ -84,57 +84,32 @@ public partial class TagPickerWindow : Window
         var name = NewTagNameBox.Text.Trim();
         if (name.Length == 0) return;
 
-        // タグの作成も操作ベースの更新（UpdateTags）にする。ロック内で最新の tags.json を読み直してから
-        // 追加するので、別ウィンドウや Rustyfiles が同時に増やしたタグ（定義・付与）を打ち消さない。
-        // 公開中のストア（一覧の列挙が読んでいる）は書き換えない。
-        int? existingId = null;
-        bool noIdLeft = false;
-        bool saved = RustyfilesBridge.UpdateTags<RustyfilesTagDef?>(
-            store =>
-            {
-                var duplicate = store.Defs.FirstOrDefault(d =>
-                    string.Equals(d.Name, name, StringComparison.OrdinalIgnoreCase));
-                if (duplicate is not null)
-                {
-                    // 同名のタグが既にある（別経路で同時に作られた場合も含む）。作成せずそのタグを選ぶ
-                    existingId = duplicate.Id;
-                    return (false, null);
-                }
-                var color = Palette[store.Defs.Count % Palette.Length];
-                var added = store.AddTagDef(name, color);
-                if (added is null)
-                {
-                    // 既存の最大 id が int.MaxValue に達していて、壊れていない id を作れない
-                    noIdLeft = true;
-                    return (false, null);
-                }
-                return (true, added);
-            },
-            out var created);
+        // タグの作成は TagCreationFlow に任せる（ロック内で最新の tags.json を読み直してから追加し、
+        // 結果を Saved / Unchanged / Conflict / Failed で返す）。成功扱いにするのは Saved と
+        // Unchanged だけで、Conflict（他のアプリが更新した）と Failed は保存できなかったものとして伝える。
+        var result = TagCreationFlow.Create(name, count => Palette[count % Palette.Length]);
 
-        if (noIdLeft)
+        NewTagNameBox.Text = "";
+        if (result.NoIdLeft)
         {
             // 壊れた id（負値）を書き込むより、作成できないことを伝える
-            NewTagNameBox.Text = "";
             LoadTags(null);
-            MessageBox.Show(this,
-                "タグ ID の上限に達しているため、これ以上タグを作成できません。",
-                "タグを作成できません", MessageBoxButton.OK, MessageBoxImage.Warning);
+            MessageBox.Show(this, result.Message!, "タグを作成できません",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
 
-        if (!saved)
+        if (!result.Succeeded)
         {
-            // 書き込めなかった（読み取り専用・権限なし等）。既存のタグは保護されている
-            NewTagNameBox.Text = "";
+            // 書き込めなかった（他のアプリと競合した・読み取り専用・権限なし等）。
+            // 既存のタグは保護されている。成功したように一覧を進めない
             LoadTags(null);
-            MessageBox.Show(this,
-                "Rustyfiles の tags.json にタグを保存できませんでした。既存のタグを消さないよう、書き込みを中止しました。",
-                "タグを作成できません", MessageBoxButton.OK, MessageBoxImage.Warning);
+            MessageBox.Show(this, result.Message!, "タグを保存できません",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
-        NewTagNameBox.Text = "";
-        LoadTags(created?.Id ?? existingId);
+
+        LoadTags(result.Created?.Id ?? result.ExistingId);
     }
 
     private void OnOk(object sender, RoutedEventArgs e)
