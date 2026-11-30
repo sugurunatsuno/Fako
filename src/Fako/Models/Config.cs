@@ -612,6 +612,25 @@ public sealed class FenceItem
     public string GitDate { get; }
     public string GitHash { get; }
 
+    /// <summary>
+    /// アイコンだけを差し替えた新しい項目を返す（ほかのフィールドはすべてそのまま引き継ぐ）。
+    /// <para>
+    /// この型は不変なので、一部だけ変えた項目を作るときはこれを使う。フィールドを並べ直して
+    /// <c>new FenceItem(...)</c> を書くと引数を取りこぼしやすい（実際にアイコンの遅延読み込みで
+    /// タグや Git の列が消えていた）。フィールドを足したときもここだけ直せば全経路に効く。
+    /// </para>
+    /// </summary>
+    public FenceItem WithIcon(ImageSource? icon) => new(
+        Path, Name, Exists, IsFolder, TypeName, Size, Modified, icon,
+        created: Created,
+        tags: Tags,
+        syncStatus: SyncStatus,
+        gitStatus: GitStatus,
+        gitMessage: GitMessage,
+        gitAuthor: GitAuthor,
+        gitDate: GitDate,
+        gitHash: GitHash);
+
     public double Opacity => Exists ? 1.0 : 0.45;
 
     /// <summary>Rustyfiles 連携が有効なら Rustyfiles 形式、そうでなければエクスプローラー形式。</summary>
