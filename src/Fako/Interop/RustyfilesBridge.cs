@@ -32,8 +32,7 @@ internal enum TagsUpdateOutcome
 internal static class RustyfilesBridge
 {
     private static readonly object Gate = new();
-    private static DateTime _settingsStamp;
-    private static RustyfilesSettings? _settingsCache;
+    private static SettingsCache? _settingsCache;
     private static string? _lastSettingsFailure;
     private static DateTime _tagsStamp;
     private static RustyfilesTagStore? _tagsCache;
@@ -98,52 +97,116 @@ internal static class RustyfilesBridge
     public static bool IsInstalled => FindExecutable() is not null || Directory.Exists(RoamingDir);
 
     /// <summary>settings.toml を読み込む（更新日時が変わっていなければキャッシュを返す）。</summary>
+    /// <para>
+    /// 詳細表示や一覧は 1 項目ごとに（<c>SizeText</c> / <c>ModifiedText</c> / <c>CreatedText</c> から）
+    /// この関数を呼ぶ。実測では 1 回あたりのコストのほぼ全部が <see cref="File.Exists(string)"/> と
+    /// <see cref="File.GetLastWriteTimeUtc(string)"/> のファイル照会（この環境で約 49 µs）で、
+    /// ロック自体は無視できる。そこで直近に読んだ結果が <see cref="SettingsTtlTicks"/> 以内なら、
+    /// ロックもファイル照会もせずにそのまま返す（鮮度の猶予は 250ms）。
+    /// </para>
+    /// <para>
+    /// 猶予を過ぎたら従来どおりロック内で更新日時を比べ直す。読み取り／解析に失敗したときは
+    /// 猶予を切る（次回すぐ確認する）ので、「壊れた内容の間は前回値を保持し、直れば次で読む」挙動は変わらない。
+    /// 設定画面の「取り込む」のように即時反映が必要な経路は <see cref="InvalidateSettingsCache"/> を通ること。
+    /// </para>
     public static RustyfilesSettings LoadSettings()
+    {
+        var cache = Volatile.Read(ref _settingsCache);
+        if (cache is not null && _settingsClock() - cache.FreshUntil < 0)
+            return cache.Settings;
+
+        return LoadSettingsLocked();
+    }
+
+    /// <summary>ロック内で更新日時を確認する経路（<see cref="LoadSettings"/> の遅い側）。</summary>
+    private static RustyfilesSettings LoadSettingsLocked()
     {
         lock (Gate)
         {
             var path = SettingsPath;
             if (!File.Exists(path))
             {
-                // ファイルが無いときだけ新規に既定値を返す
-                _settingsCache ??= new RustyfilesSettings();
-                return _settingsCache;
+                // ファイルが無いときだけ新規に既定値を返す。更新日時は持たないので、
+                // 現れたら猶予が切れた時点で読み直す
+                var previous = _settingsCache;
+                var defaults = previous?.Settings ?? new RustyfilesSettings();
+                PublishSettings(new SettingsCache(defaults, previous?.Stamp ?? default, SettingsFreshUntil()));
+                return defaults;
             }
 
             var stamp = File.GetLastWriteTimeUtc(path);
-            if (_settingsCache is not null && stamp == _settingsStamp)
-                return _settingsCache;
+            if (_settingsCache is { } hit && stamp == hit.Stamp)
+                return hit.Settings;
 
             if (!TryReadSharedText(path, out var text, out var readFailure))
             {
                 ReportSettingsFailure(path, stamp, readFailure);
-                _settingsCache ??= new RustyfilesSettings();
-                return _settingsCache;
+                return KeepPreviousSettings();
             }
 
             if (string.IsNullOrWhiteSpace(text))
             {
                 // Rustyfiles がまだ何も書いていない初期状態。ここだけは既定値で置き換えてよい
-                _settingsCache = new RustyfilesSettings();
-                _settingsStamp = stamp;
+                var empty = new SettingsCache(new RustyfilesSettings(), stamp, SettingsFreshUntil());
+                PublishSettings(empty);
                 _lastSettingsFailure = null;
-                return _settingsCache;
+                return empty.Settings;
             }
 
             if (!RustyfilesSettings.TryParseToml(text, out var settings, out var parseFailure))
             {
-                // 途中まで読めた内容で既定値に置き換えない。_settingsStamp は更新せず次回再試行する
-                _settingsCache ??= new RustyfilesSettings();
+                // 途中まで読めた内容で既定値に置き換えない。更新日時も猶予も更新せず次回再試行する
                 ReportSettingsFailure(path, stamp, parseFailure);
-                return _settingsCache;
+                return KeepPreviousSettings();
             }
 
-            _settingsCache = settings;
-            _settingsStamp = stamp;
+            PublishSettings(new SettingsCache(settings, stamp, SettingsFreshUntil()));
             _lastSettingsFailure = null;
-            return _settingsCache;
+            return settings;
         }
     }
+
+    /// <summary>
+    /// 読み取り／解析に失敗したときに前回の設定を返す。既存のキャッシュは残すが、
+    /// 鮮度の猶予は切って次回の呼び出しで必ず確認し直させる（従来の「次回再試行する」と同じ）。
+    /// </summary>
+    private static RustyfilesSettings KeepPreviousSettings()
+    {
+        var previous = _settingsCache;
+        var settings = previous?.Settings ?? new RustyfilesSettings();
+        PublishSettings(new SettingsCache(settings, previous?.Stamp ?? default, FreshUntil: 0));
+        return settings;
+    }
+
+    /// <summary>
+    /// キャッシュを公開する。速い経路はロックを取らずに <see cref="Volatile.Read{T}(ref T)"/> で読むので、
+    /// 書き込み側も <see cref="Volatile.Write{T}(ref T, T)"/> で参照の公開順序を保証する。
+    /// </summary>
+    private static void PublishSettings(SettingsCache? cache) => Volatile.Write(ref _settingsCache, cache);
+
+    /// <summary>settings.toml の読み込み結果と鮮度。読み手が中途半端な組み合わせを見ないよう 1 つの参照として公開する。</summary>
+    /// <param name="Stamp">読み込んだときの更新日時（更新日時が変わったかの判定に使う）。</param>
+    /// <param name="FreshUntil">この時刻（<see cref="SettingsClock"/> の目盛り）まではファイル照会を省いてよい。</param>
+    private sealed record SettingsCache(RustyfilesSettings Settings, DateTime Stamp, long FreshUntil);
+
+    private static Func<long> _settingsClock = Stopwatch.GetTimestamp;
+
+    /// <summary>
+    /// テスト用: 鮮度判定の時計（<see cref="Stopwatch.GetTimestamp"/> と同じ目盛り）。null で実時計に戻す。
+    /// </summary>
+    internal static Func<long>? SettingsClock
+    {
+        get => _settingsClock;
+        set => _settingsClock = value ?? Stopwatch.GetTimestamp;
+    }
+
+    /// <summary>テスト用: 鮮度の猶予（<see cref="Stopwatch"/> の目盛り）。</summary>
+    internal static long SettingsCacheTtlTicks => SettingsTtlTicks;
+
+    /// <summary>設定ファイルの照会を省く猶予（250ms）。項目ごとに呼ばれる読み込みで毎回照会しないための値。</summary>
+    private static readonly long SettingsTtlTicks = Stopwatch.Frequency / 4;
+
+    private static long SettingsFreshUntil() => _settingsClock() + SettingsTtlTicks;
 
     /// <summary>
     /// settings.toml / tags.json を読む。書き込み中は共有違反になることがあるため、少し待って数回再試行する。
@@ -174,7 +237,7 @@ internal static class RustyfilesBridge
 
     /// <summary>
     /// 読み取り失敗を記録する。同じ失敗（更新日時＋理由）が続く間はログを 1 回に抑えつつ、
-    /// 次回の呼び出しでは再試行させる（_settingsStamp は更新しない）。
+    /// 次回の呼び出しでは再試行させる（読み込んだときの更新日時は覚え直さず、鮮度の猶予も切る）。
     /// </summary>
     private static void ReportSettingsFailure(string path, DateTime stamp, string? reason)
     {
@@ -789,7 +852,8 @@ internal static class RustyfilesBridge
 
     public static void InvalidateSettingsCache()
     {
-        lock (Gate) { _settingsCache = null; _settingsStamp = default; _lastSettingsFailure = null; }
+        // 猶予（TTL）を無視して次の呼び出しで読み直させる
+        lock (Gate) { PublishSettings(null); _lastSettingsFailure = null; }
     }
 
     /// <summary>
