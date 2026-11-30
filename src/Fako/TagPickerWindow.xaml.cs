@@ -46,6 +46,15 @@ public partial class TagPickerWindow : Window
         if (TagList.SelectedItem is null && rows.Count > 0)
             TagList.SelectedIndex = 0;
         OkButton.IsEnabled = TagList.SelectedItem is not null;
+
+        // タグが 0 件でも新規作成はできる。読めない tags.json は上書きしない（作成も不可）ので理由を出す
+        bool unreadable = RustyfilesBridge.TagsUnreadable;
+        EmptyHint.Text = unreadable
+            ? "Rustyfiles の tags.json を読み取れませんでした。タグを消さないよう読み取り専用にしています。Rustyfiles 側でタグを保存し直すと回復します。"
+            : "Rustyfiles にタグがまだありません。下の入力欄から作成できます。";
+        EmptyHint.Visibility = rows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        AddTagButton.IsEnabled = !unreadable;
+        NewTagNameBox.IsEnabled = !unreadable;
     }
 
     private void OnSelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -60,6 +69,14 @@ public partial class TagPickerWindow : Window
             SelectedTag = row.Def;
             DialogResult = true;
         }
+    }
+
+    /// <summary>入力欄で Enter を押したら、OK ボタンではなくタグの追加として扱う。</summary>
+    private void OnNewTagNameKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key != Key.Enter) return;
+        e.Handled = true;
+        OnAddNewTag(sender, e);
     }
 
     private void OnAddNewTag(object sender, RoutedEventArgs e)
@@ -77,7 +94,16 @@ public partial class TagPickerWindow : Window
         }
         var color = Palette[store.Defs.Count % Palette.Length];
         var created = store.AddTagDef(name, color);
-        RustyfilesBridge.SaveTags(store);
+        if (!RustyfilesBridge.SaveTags(store))
+        {
+            // 書き込めなかった（読み取り専用・権限なし等）。メモリ上の追加も取り消して状態を戻す
+            NewTagNameBox.Text = "";
+            LoadTags(null);
+            MessageBox.Show(this,
+                "Rustyfiles の tags.json にタグを保存できませんでした。既存のタグを消さないよう、書き込みを中止しました。",
+                "タグを作成できません", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
         NewTagNameBox.Text = "";
         LoadTags(created.Id);
     }

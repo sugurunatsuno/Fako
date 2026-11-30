@@ -958,7 +958,11 @@ public sealed class RustyfilesTaggedItem
     public List<int> Tags { get; set; } = new();
 }
 
-/// <summary>Rustyfiles の tags.json ルート構造（TagStore）。</summary>
+/// <summary>
+/// Rustyfiles の tags.json ルート構造（TagStore）。
+/// Rustyfiles はこのファイルを起動時に作らず、最初にタグを付けたときに作る。
+/// そのため「ファイルが無い」ことは「タグ定義が 1 件も無い」を意味し、既定タグを補ってはいけない。
+/// </summary>
 public sealed class RustyfilesTagStore
 {
     [JsonPropertyName("defs")]
@@ -968,7 +972,7 @@ public sealed class RustyfilesTagStore
     public List<RustyfilesTaggedItem> Items { get; set; } = new();
 
     [JsonPropertyName("next_id")]
-    public int NextId { get; set; } = 8;
+    public int NextId { get; set; } = 1;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -977,44 +981,181 @@ public sealed class RustyfilesTagStore
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
     };
 
-    /// <summary>Rustyfiles 標準の 7 色タグ定義。</summary>
-    public static List<RustyfilesTagDef> DefaultDefs() => new()
+    /// <summary>タグ定義が 1 件も無い状態のストア（next_id は 1）。</summary>
+    public static RustyfilesTagStore Empty() => new()
     {
-        new() { Id = 1, Name = "Red", Color = "#EF4444" },
-        new() { Id = 2, Name = "Orange", Color = "#F97316" },
-        new() { Id = 3, Name = "Yellow", Color = "#EAB308" },
-        new() { Id = 4, Name = "Green", Color = "#22C55E" },
-        new() { Id = 5, Name = "Blue", Color = "#3B82F6" },
-        new() { Id = 6, Name = "Purple", Color = "#A855F7" },
-        new() { Id = 7, Name = "Gray", Color = "#6B7280" },
-    };
-
-    public static RustyfilesTagStore CreateDefault() => new()
-    {
-        Defs = DefaultDefs(),
+        Defs = new(),
         Items = new(),
-        NextId = 8,
+        NextId = 1,
     };
 
-    public static RustyfilesTagStore ParseJson(string json)
+    /// <summary>次に使うタグ ID（既存の最大 id + 1、定義が無ければ 1）。</summary>
+    public int NextTagId() => (Defs.Count == 0 ? 0 : Defs.Max(d => d.Id)) + 1;
+
+    /// <summary>
+    /// next_id を「既存の最大 id + 1」に揃える。Rustyfiles は next_id を検証するため、
+    /// ずれた値を書き戻さないよう保存・読み込みの両方で正規化する。
+    /// </summary>
+    public void NormalizeNextId() => NextId = NextTagId();
+
+    /// <summary>JSON を解析してストアを返す（解析できなければ空のストア）。</summary>
+    public static RustyfilesTagStore ParseJson(string json) =>
+        TryParseJson(json, out var store, out _) ? store : Empty();
+
+    /// <summary>
+    /// tags.json を解析する。JSON として読めない、または必須構造（オブジェクト・defs / items 配列・
+    /// 数値の id）を満たさないときは false を返す。呼び出し側は書き込みを中止してユーザーのタグを守ること。
+    /// </summary>
+    internal static bool TryParseJson(string json, out RustyfilesTagStore store, out string? failure)
     {
-        if (string.IsNullOrWhiteSpace(json)) return CreateDefault();
+        store = Empty();
+        failure = null;
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            failure = "内容が空です（書き込み途中の可能性）";
+            return false;
+        }
+
+        JsonDocument document;
         try
         {
-            var store = JsonSerializer.Deserialize<RustyfilesTagStore>(json, JsonOptions);
-            if (store is null) return CreateDefault();
-            store.Defs ??= new();
-            store.Items ??= new();
-            if (store.Defs.Count == 0) store.Defs = DefaultDefs();
-            int maxId = store.Defs.Count > 0 ? store.Defs.Max(d => d.Id) : 0;
-            if (store.NextId <= maxId) store.NextId = maxId + 1;
-            return store;
+            // Rustyfiles が書き出す形式は素直な JSON だが、末尾カンマとコメントだけは寛容に読む
+            document = JsonDocument.Parse(json, new JsonDocumentOptions
+            {
+                AllowTrailingCommas = true,
+                CommentHandling = JsonCommentHandling.Skip,
+            });
         }
-        catch
+        catch (JsonException ex)
         {
-            return CreateDefault();
+            failure = $"JSON として解析できません: {ex.Message}";
+            return false;
+        }
+
+        using (document)
+        {
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                failure = "ルートがオブジェクトではありません";
+                return false;
+            }
+
+            var defs = new List<RustyfilesTagDef>();
+            var ids = new HashSet<int>();
+            if (TryGetProperty(root, "defs", out var defsElement))
+            {
+                if (defsElement.ValueKind != JsonValueKind.Array)
+                {
+                    failure = "defs が配列ではありません";
+                    return false;
+                }
+                foreach (var element in defsElement.EnumerateArray())
+                {
+                    if (element.ValueKind != JsonValueKind.Object)
+                    {
+                        failure = "defs の要素がオブジェクトではありません";
+                        return false;
+                    }
+                    if (!TryGetProperty(element, "id", out var idElement)
+                        || idElement.ValueKind != JsonValueKind.Number
+                        || !idElement.TryGetInt32(out int id))
+                    {
+                        failure = "defs の要素に整数の id がありません";
+                        return false;
+                    }
+                    if (!ids.Add(id))
+                    {
+                        failure = $"defs の id が重複しています（{id}）";
+                        return false;
+                    }
+                    if (!IsOptionalString(element, "name") || !IsOptionalString(element, "color"))
+                    {
+                        failure = $"defs（id={id}）の name / color が文字列ではありません";
+                        return false;
+                    }
+                    defs.Add(new RustyfilesTagDef
+                    {
+                        Id = id,
+                        // 名前は UI 言語ごとに変わる（日本語 UI なら「赤」等）。書かれている名前をそのまま保持する
+                        Name = ReadString(element, "name") ?? "",
+                        Color = ReadString(element, "color") is { Length: > 0 } color ? color : "#888888",
+                    });
+                }
+            }
+
+            var items = new List<RustyfilesTaggedItem>();
+            if (TryGetProperty(root, "items", out var itemsElement))
+            {
+                if (itemsElement.ValueKind != JsonValueKind.Array)
+                {
+                    failure = "items が配列ではありません";
+                    return false;
+                }
+                foreach (var element in itemsElement.EnumerateArray())
+                {
+                    if (element.ValueKind != JsonValueKind.Object)
+                    {
+                        failure = "items の要素がオブジェクトではありません";
+                        return false;
+                    }
+                    if (!IsOptionalString(element, "path"))
+                    {
+                        failure = "items の要素の path が文字列ではありません";
+                        return false;
+                    }
+                    var tagged = new RustyfilesTaggedItem
+                    {
+                        Path = ReadString(element, "path") ?? "",
+                        Tags = new List<int>(),
+                    };
+                    if (TryGetProperty(element, "tags", out var tagsElement))
+                    {
+                        if (tagsElement.ValueKind != JsonValueKind.Array)
+                        {
+                            failure = "items の要素の tags が配列ではありません";
+                            return false;
+                        }
+                        foreach (var tagElement in tagsElement.EnumerateArray())
+                        {
+                            if (tagElement.ValueKind == JsonValueKind.Number && tagElement.TryGetInt32(out int tagId))
+                                tagged.Tags.Add(tagId);
+                        }
+                    }
+                    items.Add(tagged);
+                }
+            }
+
+            // next_id は書かれている値に依存せず、常に「既存の最大 id + 1」へ揃える
+            store = new RustyfilesTagStore { Defs = defs, Items = items };
+            store.NormalizeNextId();
+            return true;
         }
     }
+
+    /// <summary>プロパティ名の大小を無視して値を取り出す（Rustyfiles 側の書式変更に耐える）。</summary>
+    private static bool TryGetProperty(JsonElement element, string name, out JsonElement value)
+    {
+        if (element.TryGetProperty(name, out value)) return true;
+        foreach (var property in element.EnumerateObject())
+        {
+            if (!string.Equals(property.Name, name, StringComparison.OrdinalIgnoreCase)) continue;
+            value = property.Value;
+            return true;
+        }
+        value = default;
+        return false;
+    }
+
+    /// <summary>文字列プロパティを読む（無い・文字列でないときは null）。</summary>
+    private static string? ReadString(JsonElement element, string name) =>
+        TryGetProperty(element, name, out var value) && value.ValueKind == JsonValueKind.String
+            ? value.GetString()
+            : null;
+
+    /// <summary>省略は許すが、あるのに文字列でないものは構造の破損として扱う。</summary>
+    private static bool IsOptionalString(JsonElement element, string name) =>
+        !TryGetProperty(element, name, out var value) || value.ValueKind == JsonValueKind.String;
 
     public string ToJson() => JsonSerializer.Serialize(this, JsonOptions);
 
@@ -1023,7 +1164,8 @@ public sealed class RustyfilesTagStore
     {
         var item = Items.FirstOrDefault(i => string.Equals(i.Path, path, StringComparison.OrdinalIgnoreCase));
         if (item is null || item.Tags.Count == 0) return new();
-        var map = Defs.ToDictionary(d => d.Id);
+        // 読み込み時に id の重複は弾いているが、呼び出し側が直接 Defs を組み立てても落ちないようにする
+        var map = Defs.GroupBy(d => d.Id).ToDictionary(g => g.Key, g => g.First());
         var list = new List<RustyfilesTagDef>();
         foreach (var id in item.Tags)
         {
@@ -1066,11 +1208,15 @@ public sealed class RustyfilesTagStore
         }
     }
 
-    /// <summary>新しいタグ定義を追加する。</summary>
+    /// <summary>
+    /// 新しいタグ定義を追加する。id は既存の最大 +1（定義が無ければ 1）で、
+    /// next_id もその直後へ揃える（Rustyfiles の next_id 検証に合わせる）。
+    /// </summary>
     public RustyfilesTagDef AddTagDef(string name, string color)
     {
-        var def = new RustyfilesTagDef { Id = NextId++, Name = name.Trim(), Color = color };
+        var def = new RustyfilesTagDef { Id = NextTagId(), Name = name.Trim(), Color = color };
         Defs.Add(def);
+        NextId = def.Id + 1;
         return def;
     }
 }

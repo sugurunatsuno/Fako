@@ -17,15 +17,21 @@ internal static class RustyfilesBridge
     private static string? _lastSettingsFailure;
     private static DateTime _tagsStamp;
     private static RustyfilesTagStore? _tagsCache;
+    private static bool _tagsUnreadable;
+    private static string? _lastTagsFailure;
 
-    // Rustyfiles が settings.toml を書き込んでいる最中に読むと、共有違反や途中までの内容になる。
+    // Rustyfiles が settings.toml / tags.json を書き込んでいる最中に読むと、共有違反や途中までの内容になる。
     // 数回だけ短く待って読み直す（体感を損なわない範囲に留める）。
-    private const int SettingsReadAttempts = 3;
-    private static readonly int[] SettingsReadDelaysMs = { 20, 45 };
+    private const int ReadAttempts = 3;
+    private static readonly int[] ReadDelaysMs = { 20, 45 };
 
     /// <summary>テスト用: settings.toml のパスを差し替える（null で実際の %APPDATA% に戻す）。</summary>
     internal static string? SettingsPathOverride { get; set; }
 
+    /// <summary>テスト用: tags.json のパスを差し替える（null で実際の %APPDATA% に戻す）。</summary>
+    internal static string? TagsPathOverride { get; set; }
+
+    /// <summary>%APPDATA%\rustyfiles（Rustyfiles の設定・タグの置き場所）。</summary>
     public static string RoamingDir =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "rustyfiles");
 
@@ -33,7 +39,18 @@ internal static class RustyfilesBridge
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "rustyfiles");
 
     public static string SettingsPath => SettingsPathOverride ?? Path.Combine(RoamingDir, "settings.toml");
-    public static string TagsPath => Path.Combine(RoamingDir, "tags.json");
+
+    /// <summary>tags.json のパス（テスト時は差し替え）。</summary>
+    public static string TagsPath => TagsPathOverride ?? Path.Combine(RoamingDir, "tags.json");
+
+    /// <summary>
+    /// tags.json が存在するが読めない（壊れている）状態か。true の間は <see cref="SaveTags"/> が
+    /// 書き込みを拒否する。直近の <see cref="LoadTags"/> の結果を返す。
+    /// </summary>
+    public static bool TagsUnreadable
+    {
+        get { lock (Gate) return _tagsUnreadable; }
+    }
 
     /// <summary>インストール済みの rustyfiles.exe パス。見つからなければ null。</summary>
     public static string? FindExecutable()
@@ -64,7 +81,7 @@ internal static class RustyfilesBridge
             if (_settingsCache is not null && stamp == _settingsStamp)
                 return _settingsCache;
 
-            if (!TryReadSettingsText(path, out var text, out var readFailure))
+            if (!TryReadSharedText(path, out var text, out var readFailure))
             {
                 ReportSettingsFailure(path, stamp, readFailure);
                 _settingsCache ??= new RustyfilesSettings();
@@ -96,14 +113,14 @@ internal static class RustyfilesBridge
     }
 
     /// <summary>
-    /// settings.toml を読む。書き込み中は共有違反になることがあるため、少し待って数回再試行する。
+    /// settings.toml / tags.json を読む。書き込み中は共有違反になることがあるため、少し待って数回再試行する。
     /// 読み取りには FileShare.ReadWrite を付け、書き込み中の排他を避ける。
     /// </summary>
-    private static bool TryReadSettingsText(string path, out string text, out string? failure)
+    private static bool TryReadSharedText(string path, out string text, out string? failure)
     {
         text = "";
         failure = null;
-        for (int attempt = 0; attempt < SettingsReadAttempts; attempt++)
+        for (int attempt = 0; attempt < ReadAttempts; attempt++)
         {
             try
             {
@@ -115,8 +132,8 @@ internal static class RustyfilesBridge
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 failure = ex.Message;
-                if (attempt < SettingsReadAttempts - 1)
-                    Thread.Sleep(SettingsReadDelaysMs[Math.Min(attempt, SettingsReadDelaysMs.Length - 1)]);
+                if (attempt < ReadAttempts - 1)
+                    Thread.Sleep(ReadDelaysMs[Math.Min(attempt, ReadDelaysMs.Length - 1)]);
             }
         }
         return false;
@@ -134,7 +151,10 @@ internal static class RustyfilesBridge
         Log.Info($"警告: Rustyfiles の settings.toml を読み取れないため、前回の設定を保持します: {reason} ({path})");
     }
 
-    /// <summary>tags.json を読み込む（存在しなければ標準タグ定義を返す）。</summary>
+    /// <summary>
+    /// tags.json を読み込む。ファイルが無ければ「タグ定義なし」を返す
+    /// （Rustyfiles は最初にタグを付けたときに自ら作るので、こちらからは作らない）。
+    /// </summary>
     public static RustyfilesTagStore LoadTags()
     {
         lock (Gate)
@@ -142,52 +162,127 @@ internal static class RustyfilesBridge
             var path = TagsPath;
             if (!File.Exists(path))
             {
-                _tagsCache ??= RustyfilesTagStore.CreateDefault();
-                return _tagsCache;
+                // 不在＝タグ無し。既定タグを捏造せず、読むだけでファイルも作らない。
+                // Rustyfiles が作り次第すぐ読めるよう、キャッシュは持たない
+                _tagsCache = null;
+                _tagsStamp = default;
+                _tagsUnreadable = false;
+                _lastTagsFailure = null;
+                return RustyfilesTagStore.Empty();
             }
+
             var stamp = File.GetLastWriteTimeUtc(path);
-            if (_tagsCache is not null && stamp == _tagsStamp)
+            if (_tagsCache is not null && !_tagsUnreadable && stamp == _tagsStamp)
                 return _tagsCache;
-            try
+
+            if (!TryReadSharedText(path, out var text, out var readFailure))
             {
-                var text = File.ReadAllText(path, Encoding.UTF8);
-                _tagsCache = RustyfilesTagStore.ParseJson(text);
-                _tagsStamp = stamp;
+                // 書き込み中の共有違反など。直前まで読めていた内容は保持し、次回読み直す
+                ReportTagsFailure(path, stamp, readFailure);
+                _tagsUnreadable = true;
+                _tagsCache ??= RustyfilesTagStore.Empty();
+                _tagsStamp = default;
+                return _tagsCache;
             }
-            catch (Exception ex)
+
+            if (!RustyfilesTagStore.TryParseJson(text, out var store, out var parseFailure))
             {
-                Log.Error("Rustyfiles の tags.json を読み込めません", ex);
-                _tagsCache ??= RustyfilesTagStore.CreateDefault();
+                // 壊れたファイルは上書きしない（読み取り専用）。_tagsStamp は更新せず、次回も読み直す
+                ReportTagsFailure(path, stamp, parseFailure);
+                _tagsUnreadable = true;
+                _tagsCache = RustyfilesTagStore.Empty();
+                _tagsStamp = default;
+                return _tagsCache;
             }
+
+            _tagsCache = store;
+            _tagsStamp = stamp;
+            _tagsUnreadable = false;
+            _lastTagsFailure = null;
             return _tagsCache;
         }
     }
 
-    /// <summary>tags.json を原子的に保存する。</summary>
-    public static void SaveTags(RustyfilesTagStore store)
+    /// <summary>
+    /// tags.json を原子的に保存する。壊れている（読み取れない）ファイルは上書きせず false を返す。
+    /// 書き込み前に next_id を「既存の最大 id + 1」へ揃える（引数のストアもその値になる）。
+    /// </summary>
+    public static bool SaveTags(RustyfilesTagStore store)
     {
+        ArgumentNullException.ThrowIfNull(store);
         lock (Gate)
         {
+            var path = TagsPath;
+
+            // 読めない tags.json を上書きするとユーザーのタグが消える。読めると確認できるまで書かない
+            if (_tagsUnreadable)
+            {
+                ReportTagsFailure(path, default, "読み取り専用のため書き込みを中止しました");
+                return false;
+            }
+            if (File.Exists(path) && !IsExistingTagsFileHealthy(path))
+                return false;
+
             try
             {
-                Directory.CreateDirectory(RoamingDir);
-                var path = TagsPath;
+                store.NormalizeNextId();
+                var dir = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
                 var tmp = path + ".tmp";
                 File.WriteAllText(tmp, store.ToJson(), new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
                 File.Move(tmp, path, overwrite: true);
                 _tagsCache = store;
                 _tagsStamp = File.GetLastWriteTimeUtc(path);
+                _tagsUnreadable = false;
+                _lastTagsFailure = null;
+                return true;
             }
             catch (Exception ex)
             {
                 Log.Error("Rustyfiles の tags.json を保存できません", ex);
+                return false;
             }
         }
     }
 
+    /// <summary>既存の tags.json が読める（＝上書きしてよい）ことを確認する。</summary>
+    private static bool IsExistingTagsFileHealthy(string path)
+    {
+        var stamp = File.GetLastWriteTimeUtc(path);
+        if (!TryReadSharedText(path, out var text, out var readFailure))
+        {
+            _tagsUnreadable = true;
+            ReportTagsFailure(path, stamp, readFailure);
+            return false;
+        }
+        if (RustyfilesTagStore.TryParseJson(text, out _, out var parseFailure)) return true;
+        _tagsUnreadable = true;
+        ReportTagsFailure(path, stamp, parseFailure);
+        return false;
+    }
+
+    /// <summary>
+    /// tags.json の読み取り・解析失敗を記録する。同じ失敗（更新日時＋理由）が続く間はログを 1 回に抑える。
+    /// </summary>
+    private static void ReportTagsFailure(string path, DateTime stamp, string? reason)
+    {
+        var signature = $"{stamp.Ticks}|{reason}";
+        if (string.Equals(_lastTagsFailure, signature, StringComparison.Ordinal)) return;
+        _lastTagsFailure = signature;
+        Log.Info(
+            $"警告: Rustyfiles の tags.json を読み取れないため、タグ無しとして扱い上書きしません" +
+            $"（ユーザーのタグを保護）: {reason} ({path})");
+    }
+
     public static void InvalidateTagsCache()
     {
-        lock (Gate) { _tagsCache = null; _tagsStamp = default; }
+        lock (Gate)
+        {
+            _tagsCache = null;
+            _tagsStamp = default;
+            _tagsUnreadable = false;
+            _lastTagsFailure = null;
+        }
     }
 
     public static void InvalidateSettingsCache()
@@ -199,7 +294,7 @@ internal static class RustyfilesBridge
     public static List<RustyfilesTagDef> GetTagsForPath(string path) =>
         LoadTags().GetTagsForPath(path);
 
-    /// <summary>指定パスにタグを付与／解除して保存する。</summary>
+    /// <summary>指定パスにタグを付与／解除して保存する（保存できなければ false）。</summary>
     public static bool ToggleTag(IEnumerable<string> paths, int tagId, bool assign)
     {
         var store = LoadTags();
@@ -208,8 +303,12 @@ internal static class RustyfilesBridge
         {
             if (store.SetTag(p, tagId, assign)) changed = true;
         }
-        if (changed) SaveTags(store);
-        return changed;
+        if (!changed) return false;
+        if (SaveTags(store)) return true;
+
+        // 書き込めなかったので、メモリ上の変更を捨ててディスクの内容に戻す
+        InvalidateTagsCache();
+        return false;
     }
 
     /// <summary>Rustyfiles でフォルダー（またはファイルの親フォルダー）を開く。</summary>
