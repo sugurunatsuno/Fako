@@ -35,20 +35,20 @@ internal static class ShellIcons
         ? Math.Max(1, (long)b.PixelWidth * b.PixelHeight * 4) : 1;
 
     /// <summary>1 件分の項目（表示名・アイコン・タグ・Git 状態）を作る。</summary>
-    /// <param name="tagsSnapshot">
-    /// 呼び出し側が 1 回だけ取ったタグストアの複製。同じ塊で何件も作るときに渡すと、
-    /// ファイルごとの読み出しを省きつつ、UI スレッドのタグ変更と切り離せる
-    /// （省略時は公開中のストアを都度読む）。
+    /// <param name="tagsIndex">
+    /// 一覧 1 回分のタグ索引（<see cref="RustyfilesTagIndex.FromStore"/> で 1 個だけ作る）。
+    /// 渡すとファイルごとの照合が辞書引き 1 回で済み、ストア全件の走査が起きない。
+    /// 省略時は公開中のストアを都度引く（単発の呼び出し向け）。
     /// </param>
     public static FenceItem CreateItem(
         string path, int iconPx, bool includeGit = false, bool includeGitCommit = false,
-        RustyfilesTagStore? tagsSnapshot = null)
+        RustyfilesTagIndex? tagsIndex = null)
     {
         var iconGeneration = IconCache.Generation;
         var meta = GetMeta(path);
         var icon = GetIcon(path, iconPx, meta.Exists, iconGeneration);
         var tags = (!FolderListing.IsShellItem(path) && !FolderListing.IsAppItem(path))
-            ? RustyfilesBridge.GetTagsForPath(path, tagsSnapshot)
+            ? GetTags(path, tagsIndex)
             : (IReadOnlyList<RustyfilesTagDef>)Array.Empty<RustyfilesTagDef>();
         var git = includeGit && meta.Exists ? GitStatusReader.GetInfo(path, includeGitCommit) : default;
         return new FenceItem(
@@ -64,6 +64,15 @@ internal static class ShellIcons
     }
 
     private const int BulkIconFetchThreshold = 48;
+
+    /// <summary>
+    /// タグ一覧。索引があれば辞書引き 1 回、無ければ公開中のストアを 1 件分だけ引く。
+    /// どちらもファイルごとにストア全件を走査しない。
+    /// </summary>
+    private static IReadOnlyList<RustyfilesTagDef> GetTags(string path, RustyfilesTagIndex? tagsIndex) =>
+        tagsIndex is null
+            ? RustyfilesBridge.GetTagsForPath(path)
+            : tagsIndex.TagsFor(path);
 
     public static FenceItem CreateAppItem(AppEntry entry, int iconPx) =>
         CreateAppItem(entry, iconPx, MetaCache.Generation, IconCache.Generation);
