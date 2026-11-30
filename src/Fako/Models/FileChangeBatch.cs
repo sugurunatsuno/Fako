@@ -3,7 +3,12 @@ namespace Fako.Models;
 /// <summary>監視イベントを UI に渡す前にまとめる。タイマーまたは UI 通知は常に一つだけ。</summary>
 internal sealed class FileChangeBatch : IDisposable
 {
-    internal sealed record Changes(bool Rescan, string[] Paths);
+    /// <summary>
+    /// まとめた変更。<paramref name="Narrowed"/> は、このバッチの通知がすべて絞り込み監視
+    /// （特定のファイル名だけを見る監視）から来たか。絞り込み監視の変更をどう扱うかは
+    /// <see cref="WatcherPolicy.ShouldReload"/> が決める。
+    /// </summary>
+    internal sealed record Changes(bool Rescan, string[] Paths, bool Narrowed);
 
     private readonly object _gate = new();
     private readonly HashSet<string> _paths = new(StringComparer.OrdinalIgnoreCase);
@@ -14,7 +19,7 @@ internal sealed class FileChangeBatch : IDisposable
     private readonly Action<Changes> _apply;
     private readonly int _pathLimit;
     private long _latest;
-    private bool _pending, _rescan, _disposed;
+    private bool _pending, _rescan, _wide, _disposed;
 
     public FileChangeBatch(TimeSpan quiet, Action<Action> post, Action<Changes> apply,
         int pathLimit = 4096, TimeProvider? clock = null)
@@ -28,11 +33,14 @@ internal sealed class FileChangeBatch : IDisposable
     }
 
     // path のない Signal は振り分け用（変更があったことだけを記録）。
-    public void Signal(string? path = null, string? oldPath = null, bool rescan = false)
+    // narrowed = 絞り込み監視（特定のファイル名だけを見る監視）からの通知。
+    // バッチ全体が絞り込み監視だけであれば Changes.Narrowed が true になる。
+    public void Signal(string? path = null, string? oldPath = null, bool rescan = false, bool narrowed = false)
     {
         lock (_gate)
         {
             if (_disposed) return;
+            if (!narrowed) _wide = true;
             if (!_rescan)
             {
                 if (path != null) _paths.Add(path);
@@ -76,9 +84,9 @@ internal sealed class FileChangeBatch : IDisposable
         lock (_gate)
         {
             if (_disposed || WaitForQuiet()) return;
-            changes = new(_rescan, _paths.ToArray());
+            changes = new(_rescan, _paths.ToArray(), !_wide);
             _paths.Clear();
-            _rescan = _pending = false;
+            _rescan = _pending = _wide = false;
         }
         _apply(changes);
     }

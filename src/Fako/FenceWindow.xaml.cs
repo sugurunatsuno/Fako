@@ -948,22 +948,29 @@ public partial class FenceWindow : Window
             .Where(p => !fenced.Contains(p));
     }
 
-    private IEnumerable<string> WatchedDirectories()
+    /// <summary>
+    /// 監視するディレクトリと、そのディレクトリで反応すべき種別。
+    /// <c>TagsOnly</c> が true のディレクトリ（Rustyfiles の置き場所）は tags.json の変更だけを見る
+    /// （ログの追記や settings.toml・desktop-layout.json の書き換えでフェンスを作り直さない）。
+    /// </summary>
+    private IEnumerable<(string Dir, bool TagsOnly)> WatchedDirectories()
     {
-        var dirs = Config.Mode switch
+        IEnumerable<(string Dir, bool TagsOnly)> dirs = Config.Mode switch
         {
-            FenceMode.Portal when !string.IsNullOrEmpty(Config.PortalPath) => new[] { Config.PortalPath! },
-            FenceMode.Unsorted => new[] { FolderListing.UserDesktop, FolderListing.CommonDesktop },
-            FenceMode.Recent => FolderListing.RecentRoots(),
-            FenceMode.Apps => FolderListing.StartMenuProgramRoots(),
-            FenceMode.Tag => Directory.Exists(RustyfilesBridge.RoamingDir) ? new[] { RustyfilesBridge.RoamingDir } : Array.Empty<string>(),
-            _ => Array.Empty<string>(),
+            FenceMode.Portal when !string.IsNullOrEmpty(Config.PortalPath) => new[] { (Config.PortalPath!, false) },
+            FenceMode.Unsorted => new[] { (FolderListing.UserDesktop, false), (FolderListing.CommonDesktop, false) },
+            FenceMode.Recent => FolderListing.RecentRoots().Select(dir => (dir, false)),
+            FenceMode.Apps => FolderListing.StartMenuProgramRoots().Select(dir => (dir, false)),
+            FenceMode.Tag => Directory.Exists(RustyfilesBridge.RoamingDir)
+                ? new[] { (RustyfilesBridge.RoamingDir, true) }
+                : Array.Empty<(string, bool)>(),
+            _ => Array.Empty<(string, bool)>(),
         };
         if (Config.Mode != FenceMode.Tag && Config.View == FenceView.Details
             && Directory.Exists(RustyfilesBridge.RoamingDir)
             && EffectiveDetailColumns().Any(c => c.Id == DetailColumnId.Tags && c.Visible))
         {
-            return dirs.Append(RustyfilesBridge.RoamingDir);
+            return dirs.Append((RustyfilesBridge.RoamingDir, true));
         }
         return dirs;
     }

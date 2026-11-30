@@ -49,7 +49,7 @@ internal static class RustyfilesBridge
     public static string SettingsPath => SettingsPathOverride ?? Path.Combine(RoamingDir, "settings.toml");
 
     /// <summary>tags.json のパス（テスト時は差し替え）。</summary>
-    public static string TagsPath => TagsPathOverride ?? Path.Combine(RoamingDir, "tags.json");
+    public static string TagsPath => TagsPathOverride ?? Path.Combine(RoamingDir, WatcherPolicy.TagsFileName);
 
     /// <summary>
     /// tags.json が存在するが読めない（壊れている）状態か。true の間は <see cref="SaveTags"/> と

@@ -90,6 +90,58 @@ public class FileChangeBatchTests
         Assert.Empty(ui);
     }
 
+    [Fact]
+    public void NarrowedSignals_AreReportedAsNarrowed()
+    {
+        var clock = new ManualClock();
+        var ui = new Queue<Action>();
+        var results = new List<FileChangeBatch.Changes>();
+        using var batch = new FileChangeBatch(Quiet, ui.Enqueue, results.Add, clock: clock);
+        batch.Signal("tags.json", narrowed: true);
+        clock.Advance(Quiet);
+        ui.Dequeue()();
+        var changes = Assert.Single(results);
+        Assert.True(changes.Narrowed);
+        Assert.Equal("tags.json", Assert.Single(changes.Paths));
+    }
+
+    [Fact]
+    public void OneWideSignal_MakesTheWholeBatchWide()
+    {
+        // 通常のディレクトリ監視が 1 件でも混ざれば、そのバッチは「狭い監視だけ」ではない
+        var clock = new ManualClock();
+        var ui = new Queue<Action>();
+        var results = new List<FileChangeBatch.Changes>();
+        using var batch = new FileChangeBatch(Quiet, ui.Enqueue, results.Add, clock: clock);
+        batch.Signal("tags.json", narrowed: true);
+        batch.Signal("a.txt");
+        clock.Advance(Quiet);
+        ui.Dequeue()();
+        Assert.False(Assert.Single(results).Narrowed);
+    }
+
+    [Fact]
+    public void NarrowedFlag_DoesNotLeakIntoTheNextBatch()
+    {
+        var clock = new ManualClock();
+        var ui = new Queue<Action>();
+        var results = new List<FileChangeBatch.Changes>();
+        using var batch = new FileChangeBatch(Quiet, ui.Enqueue, results.Add, clock: clock);
+        batch.Signal("tags.json", narrowed: true);
+        clock.Advance(Quiet);
+        ui.Dequeue()();
+        batch.Signal("a.txt");
+        clock.Advance(Quiet);
+        ui.Dequeue()();
+        batch.Signal("tags.json", narrowed: true);
+        clock.Advance(Quiet);
+        ui.Dequeue()();
+
+        Assert.True(results[0].Narrowed);
+        Assert.False(results[1].Narrowed);
+        Assert.True(results[2].Narrowed);
+    }
+
     // 監視側の時間と UI 側のキューを別々に進め、実時間や Dispatcher に依存せず競合を再現。
     private sealed class ManualClock : TimeProvider
     {
