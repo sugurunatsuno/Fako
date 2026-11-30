@@ -84,20 +84,29 @@ public partial class TagPickerWindow : Window
         var name = NewTagNameBox.Text.Trim();
         if (name.Length == 0) return;
 
-        // 公開中のストアは一覧の列挙（背景スレッド）と共有されているので、複製を変更してから保存する
-        var store = RustyfilesBridge.LoadTagsSnapshot();
-        var existing = store.Defs.FirstOrDefault(d => string.Equals(d.Name, name, StringComparison.OrdinalIgnoreCase));
-        if (existing is not null)
+        // タグの作成も操作ベースの更新（UpdateTags）にする。ロック内で最新の tags.json を読み直してから
+        // 追加するので、別ウィンドウや Rustyfiles が同時に増やしたタグ（定義・付与）を打ち消さない。
+        // 公開中のストア（一覧の列挙が読んでいる）は書き換えない。
+        int? existingId = null;
+        bool saved = RustyfilesBridge.UpdateTags<RustyfilesTagDef?>(
+            store =>
+            {
+                var duplicate = store.Defs.FirstOrDefault(d =>
+                    string.Equals(d.Name, name, StringComparison.OrdinalIgnoreCase));
+                if (duplicate is not null)
+                {
+                    // 同名のタグが既にある（別経路で同時に作られた場合も含む）。作成せずそのタグを選ぶ
+                    existingId = duplicate.Id;
+                    return (false, null);
+                }
+                var color = Palette[store.Defs.Count % Palette.Length];
+                return (true, store.AddTagDef(name, color));
+            },
+            out var created);
+
+        if (!saved)
         {
-            LoadTags(existing.Id);
-            NewTagNameBox.Text = "";
-            return;
-        }
-        var color = Palette[store.Defs.Count % Palette.Length];
-        var created = store.AddTagDef(name, color);
-        if (!RustyfilesBridge.SaveTags(store))
-        {
-            // 書き込めなかった（読み取り専用・権限なし等）。変更した複製は捨て、公開中のストアはそのまま
+            // 書き込めなかった（読み取り専用・権限なし等）。既存のタグは保護されている
             NewTagNameBox.Text = "";
             LoadTags(null);
             MessageBox.Show(this,
@@ -106,7 +115,7 @@ public partial class TagPickerWindow : Window
             return;
         }
         NewTagNameBox.Text = "";
-        LoadTags(created.Id);
+        LoadTags(created?.Id ?? existingId);
     }
 
     private void OnOk(object sender, RoutedEventArgs e)

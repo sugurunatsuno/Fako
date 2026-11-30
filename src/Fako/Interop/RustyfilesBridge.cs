@@ -25,6 +25,14 @@ internal static class RustyfilesBridge
     private const int ReadAttempts = 3;
     private static readonly int[] ReadDelaysMs = { 20, 45 };
 
+    // 一時ファイルへの書き込みは成功したが置換に失敗したとき（Rustyfiles が tags.json を開いている等）の
+    // 再試行回数と待ち時間。合計しても 100ms 程度なので、UI を止めたまま諦められる範囲に収める。
+    private const int WriteAttempts = 3;
+    private static readonly int[] WriteDelaysMs = { 25, 60 };
+
+    // tags.json は BOM 無し UTF-8（Rustyfiles が書く形式に合わせる）
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+
     /// <summary>テスト用: settings.toml のパスを差し替える（null で実際の %APPDATA% に戻す）。</summary>
     internal static string? SettingsPathOverride { get; set; }
 
@@ -44,8 +52,8 @@ internal static class RustyfilesBridge
     public static string TagsPath => TagsPathOverride ?? Path.Combine(RoamingDir, "tags.json");
 
     /// <summary>
-    /// tags.json が存在するが読めない（壊れている）状態か。true の間は <see cref="SaveTags"/> が
-    /// 書き込みを拒否する。直近の <see cref="LoadTags"/> の結果を返す。
+    /// tags.json が存在するが読めない（壊れている）状態か。true の間は <see cref="SaveTags"/> と
+    /// <see cref="UpdateTags(Func{RustyfilesTagStore, bool})"/> が書き込みを拒否する。直近の読み込みの結果を返す。
     /// </summary>
     public static bool TagsUnreadable
     {
@@ -160,6 +168,11 @@ internal static class RustyfilesBridge
     /// <see cref="SaveTags"/> にキャッシュを差し替えさせる。列挙（<c>GetPathsForTag</c> 等）は
     /// 公開中のインスタンスをそのまま読んでよい（一度公開したインスタンスは変更されないため）。
     /// </para>
+    /// <para>
+    /// ただし「読み込む→複製を変更→保存」はその間の外部更新（Rustyfiles や別ウィンドウ）を
+    /// 打ち消す。付与・解除・タグ作成のような小さな変更は <see cref="UpdateTags(Func{RustyfilesTagStore, bool})"/>
+    /// を使うこと（ロック内で読み直した最新の内容に変更を適用してから保存する）。
+    /// </para>
     /// </summary>
     public static RustyfilesTagStore LoadTags()
     {
@@ -227,6 +240,11 @@ internal static class RustyfilesBridge
     /// 書き換えると別スレッドの列挙とぶつかるので、呼び出し側は保存後にもう触らないこと
     /// （変更したいときは <see cref="LoadTagsSnapshot"/> で複製を取り直す）。
     /// </para>
+    /// <para>
+    /// この API は「読み込んだストア全体を書き戻す」ため、読み込みから保存までの間に
+    /// Rustyfiles（または別ウィンドウ）が付けたタグを打ち消す。新規の変更は
+    /// <see cref="UpdateTags(Func{RustyfilesTagStore, bool})"/> を使うこと。
+    /// </para>
     /// </summary>
     public static bool SaveTags(RustyfilesTagStore store)
     {
@@ -244,25 +262,248 @@ internal static class RustyfilesBridge
             if (File.Exists(path) && !IsExistingTagsFileHealthy(path))
                 return false;
 
-            try
+            store.NormalizeNextId();
+            if (!TryWriteTagsAtomically(path, store, out _)) return false;
+
+            PublishTags(store, ReadTagsStamp(path));
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// 操作ベースの更新（変更の有無を <paramref name="mutate"/> が返す版）。
+    /// 契約は <see cref="UpdateTags{T}"/> と同じ。
+    /// </summary>
+    internal static bool UpdateTags(Func<RustyfilesTagStore, bool> mutate)
+    {
+        ArgumentNullException.ThrowIfNull(mutate);
+        return UpdateTags<bool>(store => (mutate(store), true), out _);
+    }
+
+    /// <summary>
+    /// tags.json を「操作」単位で更新する。<see cref="LoadTags"/> のキャッシュは使わず、ロック内で
+    /// ディスクから読み直した最新の内容に <paramref name="mutate"/> を適用してから書き戻すので、
+    /// 読み込み後に Rustyfiles（または別ウィンドウ）が付けたタグを打ち消さない（lost update の防止）。
+    /// <para>
+    /// 読めない・壊れている tags.json は上書きせず、何も書かずに false を返す
+    /// （ユーザーのタグを守る。以後は <see cref="TagsUnreadable"/> が true になる）。
+    /// 変更が無ければ書き込みもしない（更新日時も動かさない）。
+    /// </para>
+    /// <para>
+    /// <paramref name="mutate"/> に渡るのは最新ストアの複製で、公開中のインスタンス
+    /// （<see cref="LoadTags"/> の戻り値）は書き換えない（copy-on-write の維持）。
+    /// </para>
+    /// </summary>
+    /// <typeparam name="T"><paramref name="mutate"/> が呼び出し側へ返す値の型（作成したタグ定義など）。</typeparam>
+    /// <param name="mutate">最新ストアの複製を変更する操作。変更したとき Changed=true を返す。</param>
+    /// <param name="result">変更を保存できたとき、<paramref name="mutate"/> が返した値。</param>
+    /// <returns>
+    /// 変更を保存できたとき true。変更が無かったときも true（書き込みはしない）。
+    /// 読めない・壊れている・書き込めないときは false（既存のファイルは 1 バイトも変えない）。
+    /// </returns>
+    internal static bool UpdateTags<T>(Func<RustyfilesTagStore, (bool Changed, T Result)> mutate, out T result)
+    {
+        ArgumentNullException.ThrowIfNull(mutate);
+        lock (Gate)
+        {
+            result = default!;
+            var path = TagsPath;
+
+            // キャッシュではなくディスクから読み直す。ここで読めない／壊れているなら何も書かない
+            if (!TryReadLatestTags(path, out var latest, out var stamp))
+                return false;
+
+            // 公開中のインスタンスは列挙（背景スレッド）と共有されているので、必ず複製を変更する
+            var working = latest.Clone();
+            var (changed, value) = mutate(working);
+            if (!changed)
             {
-                store.NormalizeNextId();
-                var dir = Path.GetDirectoryName(path);
-                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-                var tmp = path + ".tmp";
-                File.WriteAllText(tmp, store.ToJson(), new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-                File.Move(tmp, path, overwrite: true);
-                _tagsCache = store;
-                _tagsStamp = File.GetLastWriteTimeUtc(path);
-                _tagsUnreadable = false;
-                _lastTagsFailure = null;
+                // 変更なし。書き込みもしない（更新日時を動かさない）
+                PublishTags(latest, stamp);
+                result = value;
                 return true;
             }
-            catch (Exception ex)
+
+            working.NormalizeNextId();
+            if (!TryWriteTagsAtomically(path, working, out _))
+                return false;   // 一時ファイルは片付け済み。公開中のキャッシュも触らない
+
+            PublishTags(working, ReadTagsStamp(path));
+            result = value;
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// ロック内で tags.json をディスクから読み直す（キャッシュは使わない）。
+    /// ファイルが無いときは「タグ定義なし」を返す（Rustyfiles が最初にタグを付けたときに作るので、
+    /// こちらからは作らない）。読めない・解析できないときは false を返し、キャッシュの状態も
+    /// <see cref="LoadTags"/> と同じ規則で「読み取り専用」に落として、以後の保存を拒否させる。
+    /// </summary>
+    private static bool TryReadLatestTags(string path, out RustyfilesTagStore store, out DateTime stamp)
+    {
+        stamp = default;
+        if (!File.Exists(path))
+        {
+            store = RustyfilesTagStore.Empty();
+            return true;
+        }
+
+        stamp = File.GetLastWriteTimeUtc(path);
+        if (!TryReadSharedText(path, out var text, out var readFailure))
+        {
+            // 書き込み中の共有違反など。直前まで読めていた内容は保持し、次回読み直す
+            _tagsUnreadable = true;
+            _tagsStamp = default;
+            ReportTagsFailure(path, stamp, readFailure);
+            store = RustyfilesTagStore.Empty();
+            return false;
+        }
+        if (!RustyfilesTagStore.TryParseJson(text, out store, out var parseFailure))
+        {
+            // 壊れたファイルは上書きしない（読み取り専用）。store は空が入っている
+            _tagsUnreadable = true;
+            _tagsCache = RustyfilesTagStore.Empty();
+            _tagsStamp = default;
+            ReportTagsFailure(path, stamp, parseFailure);
+            return false;
+        }
+        return true;
+    }
+
+    /// <summary>読み書きに成功したストアをキャッシュとして公開する（copy-on-write の起点）。</summary>
+    private static void PublishTags(RustyfilesTagStore store, DateTime stamp)
+    {
+        _tagsCache = store;
+        _tagsStamp = stamp;
+        _tagsUnreadable = false;
+        _lastTagsFailure = null;
+    }
+
+    /// <summary>
+    /// 保存直後の更新日時を読む。直後に他プロセスが消した等で読めないときは default を返し、
+    /// 次回の <see cref="LoadTags"/> に読み直させる（保存自体は成功しているので例外にはしない）。
+    /// </summary>
+    private static DateTime ReadTagsStamp(string path)
+    {
+        try
+        {
+            return File.GetLastWriteTimeUtc(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            return default;
+        }
+    }
+
+    /// <summary>
+    /// tags.json を原子的に書き出す（キャッシュには触らない）。同一ディレクトリの一時ファイルへ
+    /// 書いて <c>Flush(true)</c> でディスクへ反映してから、既存ファイルがあれば
+    /// <see cref="File.Replace(string, string, string)"/> で置換する（無ければ移動する）。
+    /// 置換が他プロセスに阻まれた場合（Rustyfiles が tags.json を開いている等）は少し待って
+    /// 数回再試行し、最後まで失敗したらログを出して false を返す。一時ファイルは必ず片付ける。
+    /// </summary>
+    /// <param name="path">置換先（tags.json）。</param>
+    /// <param name="store">書き出す内容（next_id の正規化は呼び出し側で済ませておくこと）。</param>
+    /// <param name="attempts">置換を試みた回数（再試行を含む）。</param>
+    internal static bool TryWriteTagsAtomically(string path, RustyfilesTagStore store, out int attempts)
+    {
+        ArgumentNullException.ThrowIfNull(store);
+        attempts = 0;
+
+        // 置換は同一ボリュームでしか行えないので、一時ファイルは必ず同じディレクトリに作る。
+        // 名前は書き手ごとに変える（別プロセスの Fako が同時に書いても中身が混ざらないように）
+        var tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            var dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+
+            var json = store.ToJson();
+            WriteTextDurable(tmp, json);
+
+            for (int attempt = 0; attempt < WriteAttempts; attempt++)
             {
-                Log.Error("Rustyfiles の tags.json を保存できません", ex);
-                return false;
+                attempts = attempt + 1;
+                try
+                {
+                    ReplaceTagsFile(tmp, path);
+                    return true;
+                }
+                catch (IOException ex) when (attempt < WriteAttempts - 1)
+                {
+                    // Rustyfiles などが tags.json を掴んでいると置換に失敗する。少し待ってやり直す
+                    Log.Info($"Rustyfiles の tags.json を置換できません（再試行 {attempts}/{WriteAttempts}）: {ex.Message}");
+                    Thread.Sleep(WriteDelaysMs[Math.Min(attempt, WriteDelaysMs.Length - 1)]);
+                    if (!File.Exists(tmp))
+                    {
+                        // 置換が途中まで進んで一時ファイルが消えていた。内容を書き直してやり直す
+                        WriteTextDurable(tmp, json);
+                    }
+                }
             }
+
+            // 最後の試行の例外は下の catch に落ちるので、ここへは来ない
+            return false;
+        }
+        catch (Exception ex)
+        {
+            Log.Error("Rustyfiles の tags.json を書き込めません", ex);
+            return false;
+        }
+        finally
+        {
+            // 成功しても失敗しても一時ファイルを残さない
+            TryDeleteFile(tmp);
+        }
+    }
+
+    /// <summary>
+    /// 一時ファイルを tags.json へ置換する。既存ファイルがあるときは
+    /// <see cref="File.Replace(string, string, string)"/>（同一ディレクトリ内の原子的な置換）、
+    /// 無いときは <see cref="File.Move(string, string)"/> を使う。
+    /// 置換方式では「元ファイルが一瞬消える」状態を作らないため、読む側が空を掴まない。
+    /// </summary>
+    private static void ReplaceTagsFile(string tmp, string path)
+    {
+        if (File.Exists(path))
+        {
+            try
+            {
+                // 中身だけを差し替える。バックアップは作らず、属性・ACL の複製失敗は無視する
+                File.Replace(tmp, path, destinationBackupFileName: null, ignoreMetadataErrors: true);
+                return;
+            }
+            catch (FileNotFoundException)
+            {
+                // 置換の直前に消された（Rustyfiles 側の掃除など）。無いものとして移動へ切り替える
+            }
+        }
+        File.Move(tmp, path);
+    }
+
+    /// <summary>
+    /// 一時ファイルへ BOM 無し UTF-8 で書き込み、OS の書き込みキャッシュをディスクへ反映する。
+    /// 置換後に電源断で中身が空、という壊れ方を避けるため <c>Flush(true)</c> まで行う。
+    /// </summary>
+    private static void WriteTextDurable(string path, string text)
+    {
+        var bytes = Utf8NoBom.GetBytes(text);
+        using var stream = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
+        stream.Write(bytes, 0, bytes.Length);
+        stream.Flush(flushToDisk: true);
+    }
+
+    /// <summary>一時ファイルを消す（消せなくても保存結果には影響しないので握りつぶす）。</summary>
+    private static void TryDeleteFile(string path)
+    {
+        try
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Log.Info($"一時ファイルを削除できません: {path} ({ex.Message})");
         }
     }
 
@@ -322,27 +563,29 @@ internal static class RustyfilesBridge
         (snapshot ?? LoadTags()).GetTagsForPath(path);
 
     /// <summary>
-    /// 指定パスにタグを付与／解除して保存する（保存できなければ false）。
-    /// 公開中のインスタンスは書き換えず、複製を変更してから保存する（copy-on-write）。
+    /// 指定パスにタグを付与／解除して保存する（保存できなければ false。変更が無いときも false）。
+    /// ロック内で最新の tags.json を読み直してから変更するので、読み込み後に Rustyfiles や
+    /// 別ウィンドウが付けたタグを失わない。公開中のインスタンスは書き換えず、複製を変更して保存する
+    /// （copy-on-write）。
     /// </summary>
     public static bool ToggleTag(IEnumerable<string> paths, int tagId, bool assign)
     {
+        ArgumentNullException.ThrowIfNull(paths);
+
         // LoadTags の戻り値はキャッシュと共有されていて、一覧の列挙（Task.Run 上）が同時に読む。
-        // ここで直接 SetTag すると列挙中に List が変わり、一覧の更新が例外で止まる。
-        var store = LoadTagsSnapshot();
+        // UpdateTags が渡すのは読み直した複製なので、列挙中の List を書き換えない。
         bool changed = false;
-        foreach (var p in paths)
+        bool saved = UpdateTags(store =>
         {
-            if (store.SetTag(p, tagId, assign)) changed = true;
-        }
-        if (!changed) return false;
+            foreach (var p in paths)
+            {
+                if (store.SetTag(p, tagId, assign)) changed = true;
+            }
+            return changed;
+        });
 
-        // Gate は Monitor（再入可能）なので、SaveTags が同じスレッドでロックを取り直しても止まらない。
-        if (SaveTags(store)) return true;
-
-        // 書き込めなかった。公開中のキャッシュには手を付けていないので、変更した複製を捨てるだけでよい
-        // （ディスクは読めた内容のまま＝読み取り専用の扱いを維持する）。
-        return false;
+        // 既に付いている／付いていないで何も変わらないときは、従来どおり false（書き込みもしない）
+        return saved && changed;
     }
 
     /// <summary>Rustyfiles でフォルダー（またはファイルの親フォルダー）を開く。</summary>
