@@ -207,9 +207,9 @@
                                    Text="Rustyfiles の settings.toml の [menu] 設定やタグ付け（tags.json）に対応したメニューを表示します。「その他のオプションを確認…」または Shift+右クリックで従来の Windows メニューも開けます。" />
 
                         <TextBlock Text="表示・操作" Style="{StaticResource SectionTitle}" />
-                        <CheckBox x:Name="SyncRustyfilesBox" Content="フェンス内の表示規則を Rustyfiles に合わせる（サイズ表記・拡張子・フォルダー優先など）" />
+                        <CheckBox x:Name="SyncRustyfilesBox" Content="フェンス内の表示規則を Rustyfiles に合わせる（サイズ表記・拡張子・フォルダー優先・日付書式）" />
                         <TextBlock Style="{StaticResource Hint}"
-                                   Text="Rustyfiles の settings.toml からサイズ表記・拡張子表示・フォルダー優先順を読み取ってフェンス内に反映します。" />
+                                   Text="Rustyfiles の settings.toml から、サイズ表記（binary_prefixes / decimal_sizes）・拡張子表示・フォルダー優先順・日付書式（date_format）を読み取ってフェンス内に反映します。隠しファイルやシステムファイルを表示するかどうかは、エクスプローラーの表示設定に従います（Rustyfiles の値では変わりません）。" />
 
                         <CheckBox x:Name="DesktopMarqueeBox" Content="デスクトップ上でのドラッグで範囲選択する" />
                         <TextBlock Style="{StaticResource Hint}"
