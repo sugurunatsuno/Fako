@@ -7,19 +7,24 @@ internal static class NativeMethods
     public const int GWL_EXSTYLE = -20;
     public const int GWLP_HWNDPARENT = -8;
     public const long WS_EX_TOPMOST = 0x00000008;
+    public const long WS_EX_TRANSPARENT = 0x00000020;
     public const long WS_EX_TOOLWINDOW = 0x00000080;
     public const long WS_EX_APPWINDOW = 0x00040000;
+    public const long WS_EX_NOACTIVATE = 0x08000000;
 
     public const int WM_WINDOWPOSCHANGING = 0x0046;
     public const int WM_HOTKEY = 0x0312;
     public const int WM_COMMAND = 0x0111;
+    public const int WM_MOUSEMOVE = 0x0200;
     public const int WM_LBUTTONDOWN = 0x0201;
+    public const int WM_LBUTTONUP = 0x0202;
     public const int WH_MOUSE_LL = 14;
 
     public const uint SWP_NOSIZE = 0x0001;
     public const uint SWP_NOMOVE = 0x0002;
     public const uint SWP_NOZORDER = 0x0004;
     public const uint SWP_NOACTIVATE = 0x0010;
+    public const uint SWP_SHOWWINDOW = 0x0040;
     public const uint SWP_HIDEWINDOW = 0x0080;
     public const uint SWP_NOOWNERZORDER = 0x0200;
     public static readonly IntPtr HWND_TOP = IntPtr.Zero;

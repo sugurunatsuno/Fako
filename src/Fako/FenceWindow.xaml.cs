@@ -59,8 +59,12 @@ public partial class FenceWindow : Window
     {
         (SortKey.Name, "名前"),
         (SortKey.Modified, "更新日時"),
+        (SortKey.Created, "作成日時"),
         (SortKey.Type, "種類"),
         (SortKey.Size, "サイズ"),
+        (SortKey.Tags, "タグ"),
+        (SortKey.Sync, "同期状態"),
+        (SortKey.Git, "Git 状態"),
     };
 
     // ---- テンプレートから参照する表示用の値 ----
@@ -242,19 +246,14 @@ public partial class FenceWindow : Window
         App.Current.SaveSoon();
     }
 
-    /// <summary>詳細表示の列を、フェンスの幅に収まる分だけ出す（名前 → 更新日時 → サイズ → 種類の優先順）。</summary>
+    /// <summary>詳細表示の列レイアウトを再構築する。</summary>
     private void UpdateDetailColumns()
     {
         if (Config.View != FenceView.Details) return;
-        double rest = Math.Max(0, (ActualWidth > 0 ? ActualWidth : Width) - 40) - 150; // 名前に最低 150
-        DateColWidth = rest >= 125 ? 125 : 0;
-        rest -= DateColWidth;
-        SizeColWidth = rest >= 80 ? 80 : 0;
-        rest -= SizeColWidth;
-        TypeColWidth = rest >= 120 ? Math.Min(180, rest) : 0;
+        RebuildDetailsLayout();
     }
 
-    /// <summary>並べ替えの実効値（ポータル／未整理には「手動」が無いので名前順）。</summary>
+    /// <summary>並べ替えの実効値（ポータル／未整理／タグには「手動」が無いので名前順）。</summary>
     private SortKey EffectiveSortKey =>
         Config.Mode == FenceMode.Shortcuts || Config.SortKey != SortKey.Manual ? Config.SortKey : SortKey.Name;
 
@@ -267,18 +266,35 @@ public partial class FenceWindow : Window
     {
         if (key == SortKey.Manual) return items;
         var logical = FolderListing.LogicalComparer.Instance;
-        // エクスプローラーと同じく、フォルダーを先にまとめる（降順なら後ろ）
-        // ごみ箱などのシェル項目は常に先頭（エクスプローラーのデスクトップと同じ）
-        var q = items.OrderBy(i => FolderListing.IsShellItem(i.Path) ? 0 : 1)
-            .ThenBy(i => desc ? (i.IsFolder ? 1 : 0) : (i.IsFolder ? 0 : 1));
+
+        bool foldersFirst = true;
+        bool filesFirst = false;
+        if (App.Current?.Config.SyncRustyfilesAppearance == true)
+        {
+            var rf = RustyfilesBridge.LoadSettings();
+            foldersFirst = rf.FoldersFirst;
+            filesFirst = rf.FilesFirst;
+        }
+
+        // ごみ箱などのシェル項目は常に先頭
+        IOrderedEnumerable<FenceItem> q = items.OrderBy(i => FolderListing.IsShellItem(i.Path) ? 0 : 1);
+        if (filesFirst)
+            q = q.ThenBy(i => desc ? (i.IsFolder ? 0 : 1) : (i.IsFolder ? 1 : 0));
+        else if (foldersFirst)
+            q = q.ThenBy(i => desc ? (i.IsFolder ? 1 : 0) : (i.IsFolder ? 0 : 1));
+
         q = key switch
         {
             SortKey.Modified => desc ? q.ThenByDescending(i => i.Modified ?? DateTime.MinValue) : q.ThenBy(i => i.Modified ?? DateTime.MinValue),
+            SortKey.Created => desc ? q.ThenByDescending(i => i.Created ?? DateTime.MinValue) : q.ThenBy(i => i.Created ?? DateTime.MinValue),
             SortKey.Type => desc ? q.ThenByDescending(i => i.TypeName, StringComparer.CurrentCultureIgnoreCase) : q.ThenBy(i => i.TypeName, StringComparer.CurrentCultureIgnoreCase),
             SortKey.Size => desc ? q.ThenByDescending(i => i.Size ?? -1) : q.ThenBy(i => i.Size ?? -1),
+            SortKey.Tags => desc ? q.ThenByDescending(i => i.TagsText, StringComparer.CurrentCultureIgnoreCase) : q.ThenBy(i => i.TagsText, StringComparer.CurrentCultureIgnoreCase),
+            SortKey.Sync => desc ? q.ThenByDescending(i => i.SyncStatus, StringComparer.CurrentCultureIgnoreCase) : q.ThenBy(i => i.SyncStatus, StringComparer.CurrentCultureIgnoreCase),
+            SortKey.Git => desc ? q.ThenByDescending(i => i.GitStatus, StringComparer.CurrentCultureIgnoreCase) : q.ThenBy(i => i.GitStatus, StringComparer.CurrentCultureIgnoreCase),
             _ => desc ? q.ThenByDescending(i => i.Name, logical) : q.ThenBy(i => i.Name, logical),
         };
-        return key is SortKey.Modified or SortKey.Type or SortKey.Size
+        return key != SortKey.Name
             ? q.ThenBy(i => i.Name, logical)
             : q;
     }
@@ -295,7 +311,7 @@ public partial class FenceWindow : Window
         }
         else
         {
-            Config.SortDescending = key is SortKey.Modified or SortKey.Size; // 日付・サイズは新しい／大きい順から
+            Config.SortDescending = key is SortKey.Modified or SortKey.Created or SortKey.Size; // 日付・サイズは新しい／大きい順から
         }
         Config.SortKey = key;
         UpdateHeaderLabels();
@@ -305,12 +321,8 @@ public partial class FenceWindow : Window
 
     private void UpdateHeaderLabels()
     {
-        var key = EffectiveSortKey;
-        string Label(SortKey k, string text) => key == k ? $"{text} {(Config.SortDescending ? "▼" : "▲")}" : text;
-        HeaderName.Content = Label(SortKey.Name, "名前");
-        HeaderDate.Content = Label(SortKey.Modified, "更新日時");
-        HeaderType.Content = Label(SortKey.Type, "種類");
-        HeaderSize.Content = Label(SortKey.Size, "サイズ");
+        if (Config.View == FenceView.Details)
+            RebuildDetailsLayout();
     }
 
     private void OnHeaderClick(object sender, RoutedEventArgs e)
@@ -936,14 +948,25 @@ public partial class FenceWindow : Window
             .Where(p => !fenced.Contains(p));
     }
 
-    private IEnumerable<string> WatchedDirectories() => Config.Mode switch
+    private IEnumerable<string> WatchedDirectories()
     {
-        FenceMode.Portal when !string.IsNullOrEmpty(Config.PortalPath) => new[] { Config.PortalPath! },
-        FenceMode.Unsorted => new[] { FolderListing.UserDesktop, FolderListing.CommonDesktop },
-        FenceMode.Recent => FolderListing.RecentRoots(),
-        FenceMode.Apps => FolderListing.StartMenuProgramRoots(),
-        _ => Array.Empty<string>(),
-    };
+        var dirs = Config.Mode switch
+        {
+            FenceMode.Portal when !string.IsNullOrEmpty(Config.PortalPath) => new[] { Config.PortalPath! },
+            FenceMode.Unsorted => new[] { FolderListing.UserDesktop, FolderListing.CommonDesktop },
+            FenceMode.Recent => FolderListing.RecentRoots(),
+            FenceMode.Apps => FolderListing.StartMenuProgramRoots(),
+            FenceMode.Tag => Directory.Exists(RustyfilesBridge.RoamingDir) ? new[] { RustyfilesBridge.RoamingDir } : Array.Empty<string>(),
+            _ => Array.Empty<string>(),
+        };
+        if (Config.Mode != FenceMode.Tag && Config.View == FenceView.Details
+            && Directory.Exists(RustyfilesBridge.RoamingDir)
+            && EffectiveDetailColumns().Any(c => c.Id == DetailColumnId.Tags && c.Visible))
+        {
+            return dirs.Append(RustyfilesBridge.RoamingDir);
+        }
+        return dirs;
+    }
 
     /// <summary>他のフェンスへ移されたアイテムをこのフェンスから外す。</summary>
     public void RemovePaths(IEnumerable<string> paths)
@@ -956,6 +979,14 @@ public partial class FenceWindow : Window
 
     private void RemoveSelected()
     {
+        if (Config.Mode == FenceMode.Tag && Config.TagId is int tagId)
+        {
+            var tagPaths = ItemsList.SelectedItems.Cast<FenceItem>().Select(i => i.Path).ToList();
+            if (tagPaths.Count == 0) return;
+            if (RustyfilesBridge.ToggleTag(tagPaths, tagId, assign: false))
+                App.Current.NotifyTagsChanged();
+            return;
+        }
         if (Config.Mode != FenceMode.Shortcuts) return;
         var paths = ItemsList.SelectedItems.Cast<FenceItem>().Select(i => i.Path).ToList();
         if (paths.Count == 0) return;
@@ -999,6 +1030,14 @@ public partial class FenceWindow : Window
             if (cfg == null) return;
             Config.Remote = cfg;
             Config.Title = cfg.Display;
+        }
+        else if (mode == FenceMode.Tag)
+        {
+            var tag = TagPickerWindow.Pick(this, Config.TagId);
+            if (tag == null) return;
+            Config.TagId = tag.Id;
+            Config.TagName = tag.Name;
+            Config.Title = $"🏷 {tag.Name}";
         }
 
         // ショートカットの一覧は残しておく（種類を戻したときに復活する）
@@ -1260,6 +1299,52 @@ public partial class FenceWindow : Window
         {
             if (!ItemsList.SelectedItems.Contains(item)) ItemsList.SelectedItems.Add(item);
         }
+    }
+
+    /// <summary>
+    /// デスクトップ上のドラッグ範囲選択（物理スクリーン座標）と重なる項目を選択する。
+    /// </summary>
+    public int SelectItemsInScreenRect(Rect physicalScreenRect)
+    {
+        if (!IsVisible || Host.RolledUp && !_hoverExpanded)
+        {
+            ItemsList.UnselectAll();
+            return 0;
+        }
+
+        var desired = new HashSet<FenceItem>();
+        int first = 0, last = ItemsList.Items.Count - 1;
+        if (FindItemsPanel() is { FirstRealizedIndex: >= 0 } panel)
+        {
+            first = Math.Max(0, panel.FirstRealizedIndex - 1);
+            last = Math.Min(last, panel.LastRealizedIndex + 1);
+        }
+
+        var dpi = VisualTreeHelper.GetDpi(this);
+        for (int i = first; i <= last; i++)
+        {
+            if (ItemsList.ItemContainerGenerator.ContainerFromIndex(i) is not ListBoxItem container
+                || !container.IsVisible
+                || container.DataContext is not FenceItem item)
+                continue;
+
+            var topLeft = container.PointToScreen(new Point(0, 0));
+            var bounds = new Rect(topLeft.X, topLeft.Y,
+                container.ActualWidth * dpi.DpiScaleX,
+                container.ActualHeight * dpi.DpiScaleY);
+            if (physicalScreenRect.IntersectsWith(bounds))
+                desired.Add(item);
+        }
+
+        foreach (var item in ItemsList.SelectedItems.Cast<FenceItem>().ToList())
+        {
+            if (!desired.Contains(item)) ItemsList.SelectedItems.Remove(item);
+        }
+        foreach (var item in desired)
+        {
+            if (!ItemsList.SelectedItems.Contains(item)) ItemsList.SelectedItems.Add(item);
+        }
+        return desired.Count;
     }
 
     private void OnListMouseDoubleClick(object sender, MouseButtonEventArgs e)
@@ -1611,6 +1696,8 @@ public partial class FenceWindow : Window
         {
             case FenceMode.Shortcuts:
                 return source != null ? DragDropEffects.Copy : DragDropEffects.Link;
+            case FenceMode.Tag:
+                return Config.TagId.HasValue ? DragDropEffects.Link : DragDropEffects.None;
             case FenceMode.Unsorted:
                 if (source != null)
                 {
@@ -1638,6 +1725,14 @@ public partial class FenceWindow : Window
 
         var paths = DroppedPaths(e);
         var source = e.Data.GetData(SourceFenceFormat) as string;
+
+        if (Config.Mode == FenceMode.Tag && Config.TagId is int tagId)
+        {
+            var realPaths = paths.Where(p => !FolderListing.IsShellItem(p) && !FolderListing.IsAppItem(p)).ToList();
+            if (realPaths.Count > 0 && RustyfilesBridge.ToggleTag(realPaths, tagId, assign: true))
+                App.Current.NotifyTagsChanged();
+            return;
+        }
 
         if (Config.Mode == FenceMode.Unsorted && source == null)
         {
@@ -1756,8 +1851,8 @@ public partial class FenceWindow : Window
     }
 
     /// <summary>
-    /// アイテムの右クリック: Windows 標準（エクスプローラーと同じ）のメニュー。
-    /// 出せない項目（見つからないファイルなど）のときは Fako の簡易メニュー。
+    /// アイテムの右クリック: 設定が有効なら Rustyfiles 風メニュー、そうでなければ Windows 標準メニュー。
+    /// Shift を押しながら右クリックした場合は直接 Windows 標準の拡張メニューを開く。
     /// </summary>
     private void ShowItemMenu(bool cursor)
     {
@@ -1777,12 +1872,44 @@ public partial class FenceWindow : Window
             (x, y) = (pt.X, pt.Y);
         }
 
+        bool extended = Keyboard.Modifiers.HasFlag(ModifierKeys.Shift);
+        if (App.Current.Config.UseRustyfilesMenu && !extended)
+        {
+            Action? removeAction = Config.Mode is FenceMode.Shortcuts or FenceMode.Tag ? RemoveSelected : null;
+            string? removeLabel = Config.Mode switch
+            {
+                FenceMode.Shortcuts => items.Count > 1 ? $"フェンスから外す（{items.Count} 個）" : "フェンスから外す",
+                FenceMode.Tag => items.Count > 1 ? $"このタグを外す（{items.Count} 個）" : "このタグを外す",
+                _ => null,
+            };
+
+            var rfMenu = Controls.RustyfilesContextMenu.Build(items, new Controls.RustyfilesContextMenu.Callbacks(
+                Open: list => list.ForEach(OpenItem),
+                Rename: RenameItem,
+                RemoveFromFence: removeAction,
+                RemoveFromFenceLabel: removeLabel,
+                ShowClassicShellMenu: () => Dispatcher.BeginInvoke(() => ShowClassicItemMenu(items, x, y, extended: false), DispatcherPriority.Input),
+                RefreshAfterChange: () =>
+                {
+                    ShellIcons.Invalidate(items.Select(i => i.Path));
+                    Reload();
+                }));
+            OpenWpfMenu(rfMenu);
+            return;
+        }
+
+        ShowClassicItemMenu(items, x, y, extended);
+    }
+
+    private void ShowClassicItemMenu(List<FenceItem> items, int x, int y, bool extended)
+    {
         var live = items.Where(i => i.Exists).Select(i => i.Path).ToList();
         var extras = new List<ShellContextMenu.Extra>();
         if (Config.Mode == FenceMode.Shortcuts)
             extras.Add(new(items.Count > 1 ? $"フェンスから外す（{items.Count} 個）" : "フェンスから外す", RemoveSelected));
+        else if (Config.Mode == FenceMode.Tag)
+            extras.Add(new(items.Count > 1 ? $"このタグを外す（{items.Count} 個）" : "このタグを外す", RemoveSelected));
 
-        bool extended = Keyboard.Modifiers.HasFlag(ModifierKeys.Shift);
         _menuOpen = true;
         bool shown;
         string? verb = null;
@@ -1951,6 +2078,27 @@ public partial class FenceWindow : Window
             sort.Items.Add(desc);
         }
         m.Items.Add(sort);
+        if (Config.View == FenceView.Details)
+        {
+            var colsMenu = new MenuItem { Header = "詳細の列" };
+            foreach (var col in EffectiveDetailColumns())
+            {
+                if (col.Id == DetailColumnId.Name) continue;
+                var id = col.Id;
+                var ci = new MenuItem { Header = DetailColumnConfig.DisplayName(id), IsChecked = col.Visible };
+                ci.Click += (_, _) => ToggleDetailColumn(id);
+                colsMenu.Items.Add(ci);
+            }
+            colsMenu.Items.Add(new Separator());
+            var editCols = new MenuItem { Header = "列の並び順・幅を設定…" };
+            editCols.Click += (_, _) => OpenDetailColumnsDialog();
+            colsMenu.Items.Add(editCols);
+            var importCols = new MenuItem { Header = "Rustyfiles の列設定を取り込む" };
+            importCols.Click += (_, _) => ImportRustyfilesColumns();
+            colsMenu.Items.Add(importCols);
+            m.Items.Add(colsMenu);
+        }
+
         AddItem(m, "最新の情報に更新 (F5)", () =>
         {
             if (IsApps)
@@ -2014,6 +2162,14 @@ public partial class FenceWindow : Window
         m.Items.Add(color);
         var design = AddItem(m, "外観の設定…", () => StyleEditorWindow.ShowFor(this));
         design.FontWeight = FontWeights.SemiBold;
+        AddItem(m, "Rustyfiles の外観に合わせる", () =>
+        {
+            var rf = RustyfilesBridge.LoadSettings();
+            bool dark = !string.Equals(rf.Theme, "light", StringComparison.OrdinalIgnoreCase);
+            Host.Style = RustyfilesBridge.CreateRustyfilesStyle(dark);
+            ApplyAppearance();
+            App.Current.SaveSoon();
+        });
         AddItem(m, App.Current.IsGroupSelected(this) ? "まとめ移動から外す" : "まとめ移動に追加（Ctrl+Shift+クリック）",
             () => App.Current.ToggleGroup(this));
 
@@ -2023,11 +2179,15 @@ public partial class FenceWindow : Window
         AddMode(kind, "未整理（どのフェンスにも無いデスクトップ項目）", FenceMode.Unsorted);
         AddMode(kind, "最近のファイル（仮想）", FenceMode.Recent);
         AddMode(kind, "アプリ一覧（Launchpad）", FenceMode.Apps);
+        AddMode(kind, Config.Mode == FenceMode.Tag ? "Rustyfiles タグ（タグを変更…）" : "Rustyfiles タグ…", FenceMode.Tag);
         AddMode(kind, Config.Mode == FenceMode.Remote ? "SSH（接続先を変更…）" : "SSH（リモートのフォルダー）…", FenceMode.Remote);
         m.Items.Add(kind);
 
         if (Config.Mode == FenceMode.Portal && !string.IsNullOrEmpty(Config.PortalPath))
-            AddItem(m, "フォルダーを開く", () => ShellActions.Open(Config.PortalPath!));
+        {
+            AddItem(m, "Rustyfiles で開く", () => RustyfilesBridge.OpenInRustyfiles(Config.PortalPath!));
+            AddItem(m, "エクスプローラーで開く", () => ShellActions.Open(Config.PortalPath!));
+        }
         m.Items.Add(new Separator());
         AddItem(m, "Fako の設定…", () => App.Current.OpenSettings());
         AddItem(m, "フェンスを削除", () => App.Current.DeleteFence(this));
@@ -2040,7 +2200,7 @@ public partial class FenceWindow : Window
         mi.Click += (_, _) =>
         {
             if (mode == FenceMode.Remote && Config.Mode == FenceMode.Remote) EditRemoteSettings();
-            else if (mode != Config.Mode || mode == FenceMode.Portal) ChangeMode(mode);
+            else if (mode != Config.Mode || mode is FenceMode.Portal or FenceMode.Tag) ChangeMode(mode);
         };
         parent.Items.Add(mi);
     }

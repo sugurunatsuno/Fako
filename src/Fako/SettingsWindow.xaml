@@ -193,6 +193,42 @@
                 </StackPanel>
             </TabItem>
 
+            <!-- ===== Rustyfiles 連携 ===== -->
+            <TabItem Header="Rustyfiles 連携">
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel Margin="16,4,16,16">
+                        <TextBlock Text="コンテキストメニュー" Style="{StaticResource SectionTitle}" />
+                        <CheckBox x:Name="FolderContextMenuBox" Content="エクスプローラー／Rustyfiles のフォルダー右クリックメニューに「この場所をフェンスにする」を追加する" />
+                        <TextBlock Style="{StaticResource Hint}"
+                                   Text="フォルダーやフォルダー内の背景を右クリックして、その場所をそのままポータルフェンスとして追加できます（管理者権限不要）。" />
+
+                        <CheckBox x:Name="RustyfilesMenuBox" Content="フェンス内の右クリックメニューに Rustyfiles 風メニューを使う" />
+                        <TextBlock Style="{StaticResource Hint}"
+                                   Text="Rustyfiles の settings.toml の [menu] 設定やタグ付け（tags.json）に対応したメニューを表示します。「その他のオプションを確認…」または Shift+右クリックで従来の Windows メニューも開けます。" />
+
+                        <TextBlock Text="表示・操作" Style="{StaticResource SectionTitle}" />
+                        <CheckBox x:Name="SyncRustyfilesBox" Content="フェンス内の表示規則を Rustyfiles に合わせる（サイズ表記・拡張子・フォルダー優先など）" />
+                        <TextBlock Style="{StaticResource Hint}"
+                                   Text="Rustyfiles の settings.toml からサイズ表記・拡張子表示・フォルダー優先順を読み取ってフェンス内に反映します。" />
+
+                        <CheckBox x:Name="DesktopMarqueeBox" Content="デスクトップ上でのドラッグで範囲選択する" />
+                        <TextBlock Style="{StaticResource Hint}"
+                                   Text="デスクトップの何もない場所からドラッグして、範囲内のフェンスやアイコンをまとめて選択できます。" />
+
+                        <TextBlock Text="一括同期" Style="{StaticResource SectionTitle}" />
+                        <StackPanel Orientation="Horizontal" Margin="0,4,0,0">
+                            <Button Content="全フェンスの外観を Rustyfiles（ダーク）に合わせる" Click="OnApplyRustyfilesDark" />
+                            <Button Content="ライトに合わせる" Margin="8,0,0,0" Click="OnApplyRustyfilesLight" />
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                            <Button Content="詳細表示の既定列を Rustyfiles から取り込む" Click="OnImportRustyfilesColumns" />
+                            <Button Content="詳細表示の既定列を編集…" Margin="8,0,0,0" Click="OnEditDefaultColumns" />
+                        </StackPanel>
+                        <TextBlock x:Name="RustyfilesStatusText" Margin="0,10,0,0" Opacity="0.75" FontSize="12" TextWrapping="Wrap" />
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+
             <!-- ===== 情報 ===== -->
             <TabItem Header="情報">
                 <StackPanel Margin="16,4,16,16">

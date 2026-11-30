@@ -28,8 +28,8 @@ Get-Process Fako,Kakoi -ErrorAction SilentlyContinue |
     Stop-Process -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 500
 
-dotnet publish (Join-Path $root "src\Fako") -c Release -r win-x64 --self-contained false `
-    -p:PublishSingleFile=true -o $dist -v q -nologo
+dotnet publish (Join-Path $root "src\Fako") -c Release -r win-x64 --self-contained true `
+    -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o $dist -v q -nologo
 if ($LASTEXITCODE -ne 0) { throw "ビルドに失敗しました" }
 
 New-Item -ItemType Directory -Force $Destination | Out-Null

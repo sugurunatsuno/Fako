@@ -11,7 +11,7 @@ public partial class FenceWindow
     private readonly List<FileSystemWatcher> _watchers = new();
     private FileChangeBatch? _fileChanges;
 
-    private void SetupWatchers()
+    internal void SetupWatchers()
     {
         DisposeWatchers();
         var directories = WatchedDirectories().Distinct(PathComparer).ToArray();
@@ -26,8 +26,17 @@ public partial class FenceWindow
                     ShellApps.InvalidateCache();
                     ShellIcons.InvalidateApps();
                 }
-                else if (changes.Rescan) ShellIcons.InvalidateAll();
-                else ShellIcons.Invalidate(changes.Paths);
+                else if (changes.Rescan)
+                {
+                    RustyfilesBridge.InvalidateTagsCache();
+                    ShellIcons.InvalidateAll();
+                }
+                else
+                {
+                    if (changes.Paths.Any(p => p.EndsWith("tags.json", StringComparison.OrdinalIgnoreCase)))
+                        RustyfilesBridge.InvalidateTagsCache();
+                    ShellIcons.Invalidate(changes.Paths);
+                }
                 Reload();
             });
         lock (_watchGate) _fileChanges = batch;

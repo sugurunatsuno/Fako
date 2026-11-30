@@ -71,15 +71,18 @@ public partial class FenceWindow
             var mode = Config.Mode;
             var portalPath = Config.PortalPath;
             var recentHours = Config.RecentHours;
+            var tagId = Config.TagId;
             var pageId = Config.Id;
             var sortKey = EffectiveSortKey;
             var descending = Config.SortDescending;
             var iconPx = _iconPx;
+            var includeGit = NeedsGitMetadata();
+            var includeGitCommit = NeedsGitCommitMetadata();
             var manual = Config.Items.ToList();
             var fenced = mode == FenceMode.Unsorted ? App.Current.AllShortcutPaths() : null;
 
             var (paths, portalMissing) = await Task.Run(
-                () => EnumerateLocal(mode, portalPath, recentHours, manual, fenced), ct).ConfigureAwait(true);
+                () => EnumerateLocal(mode, portalPath, recentHours, tagId, manual, fenced), ct).ConfigureAwait(true);
             if (IsStale(cts, pageId)) return;
 
             _portalMissing = portalMissing;
@@ -89,7 +92,7 @@ public partial class FenceWindow
             {
                 var chunk = paths.GetRange(i, Math.Min(MetaChunkSize, paths.Count - i));
                 var batch = await ShellListingWorker.InvokeAsync(
-                    () => chunk.Select(p => ShellIcons.CreateItem(p, 0)).ToList(), ct).ConfigureAwait(true);
+                    () => chunk.Select(p => ShellIcons.CreateItem(p, 0, includeGit, includeGitCommit)).ToList(), ct).ConfigureAwait(true);
                 if (IsStale(cts, pageId)) return;
                 loaded.AddRange(batch);
             }
@@ -123,7 +126,7 @@ public partial class FenceWindow
 
     /// <summary>一覧の内容を作る（UI スレッド以外で動く）。</summary>
     private static (List<string> Paths, bool PortalMissing) EnumerateLocal(
-        FenceMode mode, string? portalPath, int recentHours, List<string> manual, HashSet<string>? fenced)
+        FenceMode mode, string? portalPath, int recentHours, int? tagId, List<string> manual, HashSet<string>? fenced)
     {
         switch (mode)
         {
@@ -134,6 +137,10 @@ public partial class FenceWindow
                 return (UnsortedPaths(fenced ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase)).ToList(), false);
             case FenceMode.Recent:
                 return (FolderListing.RecentFiles(recentHours, 100).ToList(), false);
+            case FenceMode.Tag:
+                if (tagId is not int id) return (new List<string>(), false);
+                var store = RustyfilesBridge.LoadTags();
+                return (store.GetPathsForTag(id), false);
             default:
                 return (manual, false);
         }

@@ -20,6 +20,8 @@ public enum FenceMode
     Recent,
     /// <summary>インストール済みアプリ一覧（shell:AppsFolder の仮想フェンス）。</summary>
     Apps,
+    /// <summary>Rustyfiles のタグが付いたファイルをまとめる仮想フェンス。</summary>
+    Tag,
 }
 
 public enum RemoteAuth
@@ -80,6 +82,10 @@ public enum SortKey
     Modified,
     Type,
     Size,
+    Created,
+    Tags,
+    Sync,
+    Git,
 }
 
 public sealed class FenceConfig
@@ -115,6 +121,13 @@ public sealed class FenceConfig
     public bool AppsSingleClick { get; set; } = true;
     /// <summary>「アプリ一覧」フェンスでは検索バーを常に表示する。</summary>
     public bool AppsAlwaysShowSearch { get; set; } = true;
+
+    /// <summary>Rustyfiles タグフェンス（Mode = Tag）の対象タグ ID。</summary>
+    public int? TagId { get; set; }
+    /// <summary>Rustyfiles タグフェンスの表示名フォールバック。</summary>
+    public string? TagName { get; set; }
+    /// <summary>詳細表示の列設定（null = 既定／Rustyfiles ベースを使用）。</summary>
+    public List<DetailColumnConfig>? DetailColumns { get; set; }
 
     /// <summary>
     /// タブ: このフェンス自身が 1 枚目のページで、ここに 2 枚目以降のページを持つ。
@@ -257,6 +270,15 @@ public sealed class AppConfig
 
     /// <summary>新しいフェンスの外観。</summary>
     public FenceStyle DefaultStyle { get; set; } = new();
+
+    /// <summary>フェンス内のアイテム右クリックに Rustyfiles 風メニューを使う。</summary>
+    public bool UseRustyfilesMenu { get; set; } = true;
+    /// <summary>フェンス内の表示規則（サイズ表記・拡張子・フォルダー優先・選択枠など）を Rustyfiles に合わせる。</summary>
+    public bool SyncRustyfilesAppearance { get; set; } = true;
+    /// <summary>デスクトップ上のドラッグで範囲選択（複数フェンス／アイコンのまとめて選択）を行う。</summary>
+    public bool DesktopMarqueeSelect { get; set; } = true;
+    /// <summary>詳細表示の既定列設定（null = Rustyfiles の settings.toml をベースにする）。</summary>
+    public List<DetailColumnConfig>? DefaultDetailColumns { get; set; }
 
     /// <summary>SSH の信頼済みホスト鍵（"host:port" → "ssh-ed25519 SHA256:..."）。初回接続時に確認して登録する。</summary>
     public Dictionary<string, string> KnownHosts { get; set; } = new();
@@ -545,7 +567,15 @@ public sealed class ConfigConflictException(string path)
 public sealed class FenceItem
 {
     public FenceItem(string path, string name, bool exists, bool isFolder, string typeName,
-        long? size, DateTime? modified, ImageSource? icon)
+        long? size, DateTime? modified, ImageSource? icon,
+        DateTime? created = null,
+        IReadOnlyList<RustyfilesTagDef>? tags = null,
+        string syncStatus = "",
+        string gitStatus = "",
+        string gitMessage = "",
+        string gitAuthor = "",
+        string gitDate = "",
+        string gitHash = "")
     {
         Path = path;
         Name = name;
@@ -555,6 +585,14 @@ public sealed class FenceItem
         Size = size;
         Modified = modified;
         Icon = icon;
+        Created = created;
+        Tags = tags ?? Array.Empty<RustyfilesTagDef>();
+        SyncStatus = syncStatus;
+        GitStatus = gitStatus;
+        GitMessage = gitMessage;
+        GitAuthor = gitAuthor;
+        GitDate = gitDate;
+        GitHash = gitHash;
     }
 
     public string Path { get; }
@@ -564,14 +602,51 @@ public sealed class FenceItem
     public string TypeName { get; }
     public long? Size { get; }
     public DateTime? Modified { get; }
+    public DateTime? Created { get; }
     public ImageSource? Icon { get; }
+    public IReadOnlyList<RustyfilesTagDef> Tags { get; }
+    public string SyncStatus { get; }
+    public string GitStatus { get; }
+    public string GitMessage { get; }
+    public string GitAuthor { get; }
+    public string GitDate { get; }
+    public string GitHash { get; }
 
     public double Opacity => Exists ? 1.0 : 0.45;
 
-    /// <summary>エクスプローラーと同じ「12,345 KB」形式（1 バイト以上は切り上げ）。</summary>
-    public string SizeText => Size is long s ? $"{(long)Math.Ceiling(s / 1024.0):N0} KB" : "";
+    /// <summary>Rustyfiles 連携が有効なら Rustyfiles 形式、そうでなければエクスプローラー形式。</summary>
+    public string SizeText
+    {
+        get
+        {
+            if (Size is not long s) return "";
+            if (App.Current?.Config.SyncRustyfilesAppearance == true)
+                return Interop.RustyfilesBridge.FormatSize(s);
+            return $"{(long)Math.Ceiling(s / 1024.0):N0} KB";
+        }
+    }
 
     public string ModifiedText => Modified?.ToString("yyyy/MM/dd HH:mm") ?? "";
+    public string CreatedText => Created?.ToString("yyyy/MM/dd HH:mm") ?? "";
+    public string TagsText => Tags.Count == 0 ? "" : string.Join(", ", Tags.Select(t => t.Name));
+    public bool HasTags => Tags.Count > 0;
+
+    public string GetColumnText(DetailColumnId id) => id switch
+    {
+        DetailColumnId.Name => Name,
+        DetailColumnId.Modified => ModifiedText,
+        DetailColumnId.Created => CreatedText,
+        DetailColumnId.Kind => TypeName,
+        DetailColumnId.Size => SizeText,
+        DetailColumnId.Tags => TagsText,
+        DetailColumnId.Sync => SyncStatus,
+        DetailColumnId.Git => GitStatus,
+        DetailColumnId.GitMessage => GitMessage,
+        DetailColumnId.GitAuthor => GitAuthor,
+        DetailColumnId.GitDate => GitDate,
+        DetailColumnId.GitHash => GitHash,
+        _ => "",
+    };
 
     public string Tooltip
     {
@@ -582,6 +657,8 @@ public sealed class FenceItem
             var lines = new List<string> { header, $"種類: {TypeName}" };
             if (Size != null) lines.Add($"サイズ: {SizeText}");
             if (Modified != null) lines.Add($"更新日時: {ModifiedText}");
+            if (Tags.Count > 0) lines.Add($"タグ: {TagsText}");
+            if (!string.IsNullOrEmpty(GitStatus)) lines.Add($"Git: {GitStatus}");
             return string.Join("\n", lines);
         }
     }

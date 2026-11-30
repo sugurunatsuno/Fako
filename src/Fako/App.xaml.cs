@@ -20,8 +20,10 @@ public partial class App : Application
 
     private readonly List<FenceWindow> _windows = new();
     private Mutex? _mutex;
+    private SingleInstanceIpc? _ipc;
     private TrayIcon? _tray;
     private DesktopDoubleClickHook? _hook;
+    private DesktopMarqueeOverlay? _marqueeOverlay;
     private DispatcherTimer? _saveTimer;
     private HwndSource? _hotkeySource;
     private bool _peeking;
@@ -47,16 +49,27 @@ public partial class App : Application
         uint hash = 2166136261;
         foreach (char ch in ConfigStore.Directory.ToUpperInvariant()) hash = (hash ^ ch) * 16777619;
         var mutexName = $"{MutexName}.{hash:x8}";
+        var pipeName = SingleInstanceIpc.PipeNameForHash(hash);
+        var addPortalArg = SingleInstanceIpc.ParseAddPortalArg(e.Args);
+
         _mutex = new Mutex(true, mutexName, out bool created);
         if (!created)
         {
-            MessageBox.Show("Fako はすでに起動しています。\nタスクトレイのアイコンから操作できます。", "Fako",
-                MessageBoxButton.OK, MessageBoxImage.Information);
+            if (addPortalArg != null)
+            {
+                SingleInstanceIpc.TrySend(pipeName, $"ADD_PORTAL|{addPortalArg}");
+            }
+            else
+            {
+                MessageBox.Show("Fako はすでに起動しています。\nタスクトレイのアイコンから操作できます。", "Fako",
+                    MessageBoxButton.OK, MessageBoxImage.Information);
+            }
             _mutex.Dispose();
             _mutex = null;
             Shutdown();
             return;
         }
+        _ipc = new SingleInstanceIpc(pipeName, HandleIpcCommand);
 
         _saveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(600) };
         _saveTimer.Tick += (_, _) => { _saveTimer.Stop(); SaveNow(); };
@@ -73,8 +86,8 @@ public partial class App : Application
                 $"現在の場所: {Environment.ProcessPath}",
                 "Fako", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
-        try { AutoStart.Migrate(); AutoStart.RefreshPath(); }
-        catch (Exception ex) { Log.Error("自動起動の更新に失敗", ex); }
+        try { AutoStart.Migrate(); AutoStart.RefreshPath(); ShellContextMenuRegistrar.RefreshPathIfRegistered(); }
+        catch (Exception ex) { Log.Error("自動起動・コンテキストメニューの更新に失敗", ex); }
         Config = LoadConfigWithRetry();
         if (_startupAborted) return;
 
@@ -94,6 +107,8 @@ public partial class App : Application
         }
         TryShowPendingSaveNotice();
         if (_startupAborted) return;
+        if (addPortalArg != null)
+            Dispatcher.BeginInvoke(() => AddPortalFromExternal(addPortalArg), DispatcherPriority.ApplicationIdle);
 
         // テスト用: FAKO_OPEN=settings[:タブ番号] / style で起動時に画面を開く（旧名 KAKOI_OPEN も可）
         var openRequest = Environment.GetEnvironmentVariable("FAKO_OPEN")
@@ -257,6 +272,10 @@ public partial class App : Application
             _hotkeySource.Dispose();
             _hotkeySource = null;
         }
+        _ipc?.Dispose();
+        _ipc = null;
+        _marqueeOverlay?.Close();
+        _marqueeOverlay = null;
         _hook?.Dispose();
         _foreground?.Dispose();
         DisposeDesktopWatchers();
@@ -649,7 +668,13 @@ public partial class App : Application
     {
         ApplyDoubleClickHook();
         ApplyIconMode();
-        foreach (var w in _windows) w.RefreshPrivacy();
+        RustyfilesBridge.InvalidateSettingsCache();
+        ShellIcons.InvalidateAll();
+        foreach (var w in _windows)
+        {
+            w.RefreshPrivacy();
+            w.Reload();
+        }
         SetupDesktopWatchers();
         RunRules(force: false);
         SaveSoon();
@@ -911,6 +936,73 @@ public partial class App : Application
             NewFence(FenceMode.Portal, portalPath: dlg.FolderName);
     }
 
+    /// <summary>Rustyfiles のタグを選ぶダイアログを出してタグフェンスを追加する。</summary>
+    public void NewTagFence()
+    {
+        var tag = TagPickerWindow.Pick();
+        if (tag is null) return;
+        var w = NewFence(FenceMode.Tag, title: $"🏷 {tag.Name}", rename: false);
+        w.Config.TagId = tag.Id;
+        w.Config.TagName = tag.Name;
+        w.SetupWatchers();
+        w.Reload();
+        SaveSoon();
+    }
+
+    /// <summary>tags.json が更新されたときにタグフェンスやタグ列表示中のフェンスを再読み込みする。</summary>
+    public void NotifyTagsChanged()
+    {
+        RustyfilesBridge.InvalidateTagsCache();
+        foreach (var w in _windows)
+        {
+            if (w.Config.Mode == FenceMode.Tag || w.Config.View == FenceView.Details)
+                w.Reload();
+        }
+    }
+
+    private void HandleIpcCommand(string line)
+    {
+        const string prefix = "ADD_PORTAL|";
+        if (line.StartsWith(prefix, StringComparison.Ordinal))
+        {
+            var path = line[prefix.Length..].Trim();
+            Dispatcher.BeginInvoke(() => AddPortalFromExternal(path));
+        }
+    }
+
+    /// <summary>エクスプローラー／Rustyfiles のコンテキストメニュー「この場所をフェンスにする」から呼ばれたときの処理。</summary>
+    public void AddPortalFromExternal(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return;
+        string normalized;
+        try { normalized = Path.GetFullPath(path.TrimEnd('\\') + (path.EndsWith(':') ? "\\" : "")); }
+        catch { normalized = path; }
+        if (!Directory.Exists(normalized))
+        {
+            Log.Info($"AddPortalFromExternal: directory not found: {normalized}");
+            return;
+        }
+        if (AllHidden) SetAllHidden(false);
+
+        // すでに同じフォルダーのポータルがあれば前面にフォーカスする
+        var existing = _windows.FirstOrDefault(w =>
+            w.Pages.Any(p => p.Mode == FenceMode.Portal
+                             && string.Equals(p.PortalPath?.TrimEnd('\\'), normalized.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)));
+        if (existing is not null)
+        {
+            var page = existing.Pages.First(p => p.Mode == FenceMode.Portal
+                && string.Equals(p.PortalPath?.TrimEnd('\\'), normalized.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase));
+            existing.SwitchTo(page);
+            existing.FocusList();
+            Log.Info($"AddPortalFromExternal: focused existing portal {normalized}");
+            return;
+        }
+
+        var w = NewFence(FenceMode.Portal, portalPath: normalized, rename: false);
+        w.FocusList();
+        Log.Info($"AddPortalFromExternal: created portal {normalized}");
+    }
+
     public void DeleteFence(FenceWindow w)
     {
         int registered = w.Pages.Where(p => p.Mode == FenceMode.Shortcuts).Sum(p => p.Items.Count);
@@ -1056,12 +1148,19 @@ public partial class App : Application
 
     private void ApplyDoubleClickHook()
     {
-        if (Config.DoubleClickToHide && _hook == null)
+        bool needHook = Config.DoubleClickToHide || Config.DesktopMarqueeSelect;
+        if (needHook && _hook == null)
         {
             try
             {
-                _hook = new DesktopDoubleClickHook(Dispatcher);
+                _hook = new DesktopDoubleClickHook(Dispatcher)
+                {
+                    DoubleClickEnabled = Config.DoubleClickToHide,
+                    MarqueeEnabled = Config.DesktopMarqueeSelect,
+                };
                 _hook.DoubleClicked += ToggleAllHidden;
+                _hook.MarqueeUpdated += OnDesktopMarqueeUpdated;
+                _hook.MarqueeEnded += OnDesktopMarqueeEnded;
                 Log.Info("mouse hook installed");
             }
             catch (Exception ex)
@@ -1069,10 +1168,74 @@ public partial class App : Application
                 Log.Error("マウスフックの登録に失敗", ex);
             }
         }
-        else if (!Config.DoubleClickToHide && _hook != null)
+        else if (needHook && _hook != null)
+        {
+            _hook.DoubleClickEnabled = Config.DoubleClickToHide;
+            _hook.MarqueeEnabled = Config.DesktopMarqueeSelect;
+        }
+        else if (!needHook && _hook != null)
         {
             _hook.Dispose();
             _hook = null;
+            _marqueeOverlay?.HideOverlay();
+        }
+    }
+
+    private void OnDesktopMarqueeUpdated(NativeMethods.POINT start, NativeMethods.POINT current)
+    {
+        if (AllHidden) return;
+        int left = Math.Min(start.X, current.X);
+        int top = Math.Min(start.Y, current.Y);
+        int width = Math.Abs(current.X - start.X);
+        int height = Math.Abs(current.Y - start.Y);
+
+        _marqueeOverlay ??= new DesktopMarqueeOverlay();
+        _marqueeOverlay.ShowAtPhysicalRect(left, top, width, height);
+
+        var rect = new Rect(left, top, width, height);
+        var hitFences = new List<FenceWindow>();
+        int totalSelectedItems = 0;
+
+        foreach (var w in _windows)
+        {
+            if (!w.IsVisible) continue;
+            if (ScreenRect(w).IntersectsWith(rect))
+            {
+                hitFences.Add(w);
+                totalSelectedItems += w.SelectItemsInScreenRect(rect);
+            }
+            else
+            {
+                w.SelectItemsInScreenRect(Rect.Empty);
+            }
+        }
+
+        // 複数フェンスに跨る場合、または項目に当たらずフェンス枠を囲んだ場合はまとめ移動グループを選択
+        bool selectGroup = hitFences.Count >= 2 || (hitFences.Count == 1 && totalSelectedItems == 0);
+        SetGroupSelection(selectGroup ? hitFences : Array.Empty<FenceWindow>());
+    }
+
+    private void OnDesktopMarqueeEnded(NativeMethods.POINT start, NativeMethods.POINT end)
+    {
+        OnDesktopMarqueeUpdated(start, end);
+        _marqueeOverlay?.HideOverlay();
+    }
+
+    private void SetGroupSelection(IEnumerable<FenceWindow> fences)
+    {
+        var next = fences.ToHashSet();
+        foreach (var w in _groupSelection.ToList())
+        {
+            if (!next.Contains(w))
+            {
+                _groupSelection.Remove(w);
+                w.SetGroupSelected(false);
+            }
+        }
+        foreach (var w in next)
+        {
+            if (_groupSelection.Add(w))
+                w.SetGroupSelected(true);
         }
     }
 

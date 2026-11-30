@@ -127,7 +127,7 @@
             <Setter Property="FontSize" Value="{Binding ItemSubFontSize, RelativeSource={RelativeSource AncestorType=Window}}" />
         </Style>
         <Style x:Key="DetailCell" TargetType="TextBlock" BasedOn="{StaticResource SubText}">
-            <Setter Property="Padding" Value="8,0,0,0" />
+            <Setter Property="Padding" Value="8,0,4,0" />
         </Style>
 
         <!-- ===== 表示ごとのテンプレート ===== -->
@@ -148,6 +148,18 @@
             <DockPanel Width="{Binding TileWidth, RelativeSource={RelativeSource AncestorType=Window}}" Opacity="{Binding Opacity}">
                 <Image DockPanel.Dock="Left" Source="{Binding Icon}" Width="16" Height="16" Margin="0,0,6,0"
                        RenderOptions.BitmapScalingMode="HighQuality" />
+                <ItemsControl DockPanel.Dock="Right" ItemsSource="{Binding Tags}" VerticalAlignment="Center" Margin="4,0,0,0">
+                    <ItemsControl.ItemsPanel>
+                        <ItemsPanelTemplate>
+                            <StackPanel Orientation="Horizontal" />
+                        </ItemsPanelTemplate>
+                    </ItemsControl.ItemsPanel>
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <Ellipse Width="7" Height="7" Fill="{Binding Color}" Margin="2,0,0,0" ToolTip="{Binding Name}" />
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
                 <TextBlock Text="{Binding Name}" Style="{StaticResource NameText}" />
             </DockPanel>
         </DataTemplate>
@@ -286,19 +298,9 @@
                                    Style="{StaticResource SubText}" />
 
                         <Border x:Name="DetailsHeader" DockPanel.Dock="Top" Visibility="Collapsed" Height="22"
-                                Margin="7,2,13,0" BorderBrush="#33FFFFFF" BorderThickness="0,0,0,1">
-                            <DockPanel>
-                                <Button x:Name="HeaderSize" DockPanel.Dock="Right" Tag="Size" Click="OnHeaderClick"
-                                        Style="{StaticResource HeaderButton}" HorizontalContentAlignment="Right"
-                                        Width="{Binding SizeColWidth, RelativeSource={RelativeSource AncestorType=Window}}" />
-                                <Button x:Name="HeaderType" DockPanel.Dock="Right" Tag="Type" Click="OnHeaderClick"
-                                        Style="{StaticResource HeaderButton}"
-                                        Width="{Binding TypeColWidth, RelativeSource={RelativeSource AncestorType=Window}}" />
-                                <Button x:Name="HeaderDate" DockPanel.Dock="Right" Tag="Modified" Click="OnHeaderClick"
-                                        Style="{StaticResource HeaderButton}"
-                                        Width="{Binding DateColWidth, RelativeSource={RelativeSource AncestorType=Window}}" />
-                                <Button x:Name="HeaderName" Tag="Name" Click="OnHeaderClick" Style="{StaticResource HeaderButton}" />
-                            </DockPanel>
+                                Margin="10,2,16,0" BorderBrush="#33FFFFFF" BorderThickness="0,0,0,1"
+                                PreviewMouseRightButtonUp="OnDetailsHeaderRightClick">
+                            <DockPanel x:Name="DetailsHeaderPanel" />
                         </Border>
 
                         <Grid>

@@ -69,6 +69,15 @@ public partial class SettingsWindow : Window
         UpdateRuleEditor();
         UpdateExclusionsButton();
 
+        // Rustyfiles 連携
+        FolderContextMenuBox.IsChecked = ShellContextMenuRegistrar.IsRegistered();
+        RustyfilesMenuBox.IsChecked = cfg.UseRustyfilesMenu;
+        SyncRustyfilesBox.IsChecked = cfg.SyncRustyfilesAppearance;
+        DesktopMarqueeBox.IsChecked = cfg.DesktopMarqueeSelect;
+        RustyfilesStatusText.Text = RustyfilesBridge.IsInstalled
+            ? $"検出済み: {RustyfilesBridge.FindExecutable() ?? RustyfilesBridge.RoamingDir}"
+            : "Rustyfiles のインストールは検出されませんでした（設定のみ事前構成できます）。";
+
         // 情報
         VersionText.Text = $"バージョン {typeof(App).Assembly.GetName().Version?.ToString(3)}";
         ConfigPathText.Text = $"設定: {App.Current.Store.FilePath}";
@@ -115,8 +124,49 @@ public partial class SettingsWindow : Window
         cfg.AutoSortEnabled = AutoSortBox.IsChecked == true;
         cfg.Rules = _rules.Select(r => r.ToRule()).ToList();
 
+        // Rustyfiles 連携
+        ShellContextMenuRegistrar.SetRegistered(FolderContextMenuBox.IsChecked == true);
+        cfg.UseRustyfilesMenu = RustyfilesMenuBox.IsChecked == true;
+        cfg.SyncRustyfilesAppearance = SyncRustyfilesBox.IsChecked == true;
+        cfg.DesktopMarqueeSelect = DesktopMarqueeBox.IsChecked == true;
+
         App.Current.ApplySettings();
         return true;
+    }
+
+    private void OnApplyRustyfilesDark(object sender, RoutedEventArgs e)
+    {
+        var style = RustyfilesBridge.CreateRustyfilesStyle(darkMode: true);
+        App.Current.Config.DefaultStyle = style.Clone();
+        App.Current.ApplyStyleToAll(style);
+        RustyfilesStatusText.Text = "すべてのフェンスと既定の外観を Rustyfiles（ダーク）に合わせました。";
+    }
+
+    private void OnApplyRustyfilesLight(object sender, RoutedEventArgs e)
+    {
+        var style = RustyfilesBridge.CreateRustyfilesStyle(darkMode: false);
+        App.Current.Config.DefaultStyle = style.Clone();
+        App.Current.ApplyStyleToAll(style);
+        RustyfilesStatusText.Text = "すべてのフェンスと既定の外観を Rustyfiles（ライト）に合わせました。";
+    }
+
+    private void OnImportRustyfilesColumns(object sender, RoutedEventArgs e)
+    {
+        RustyfilesBridge.InvalidateSettingsCache();
+        var cols = DetailColumnConfig.FromRustyfiles(RustyfilesBridge.LoadSettings().Columns);
+        App.Current.Config.DefaultDetailColumns = cols;
+        App.Current.ApplySettings();
+        RustyfilesStatusText.Text = "Rustyfiles の settings.toml から詳細表示の既定列を取り込みました。";
+    }
+
+    private void OnEditDefaultColumns(object sender, RoutedEventArgs e)
+    {
+        var current = DetailColumnConfig.Normalize(App.Current.Config.DefaultDetailColumns, RustyfilesBridge.LoadSettings().Columns);
+        var dlg = new DetailColumnsWindow(current) { Owner = this };
+        if (dlg.ShowDialog() != true) return;
+        App.Current.Config.DefaultDetailColumns = dlg.Result;
+        App.Current.ApplySettings();
+        RustyfilesStatusText.Text = "詳細表示の既定列を更新しました。";
     }
 
     // ------------------------------------------------------------------

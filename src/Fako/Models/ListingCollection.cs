@@ -55,5 +55,9 @@ internal sealed class ListingCollection : ObservableCollection<FenceItem>
         && a.IsFolder == b.IsFolder
         && a.TypeName == b.TypeName
         && a.Size == b.Size
-        && a.Modified == b.Modified;
+        && a.Modified == b.Modified
+        && a.Created == b.Created
+        && a.TagsText == b.TagsText
+        && a.SyncStatus == b.SyncStatus
+        && a.GitStatus == b.GitStatus;
 }

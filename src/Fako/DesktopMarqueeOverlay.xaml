@@ -1,0 +1,8 @@
+<Window x:Class="Fako.DesktopMarqueeOverlay"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        WindowStyle="None" AllowsTransparency="True" Background="Transparent"
+        ShowInTaskbar="False" ShowActivated="False" Topmost="True"
+        ResizeMode="NoResize" IsHitTestVisible="False">
+    <Border Background="#269CC8FF" BorderBrush="#CC9CC8FF" BorderThickness="1.5" CornerRadius="3" />
+</Window>

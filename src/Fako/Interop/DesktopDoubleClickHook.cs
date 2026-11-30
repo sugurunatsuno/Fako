@@ -31,7 +31,19 @@ internal sealed class DesktopDoubleClickHook : IDisposable
     private int _checking;
     private int _ignoredLogs;
 
+    // デスクトップ上のドラッグ範囲選択（マーキー）
+    private bool _dragCandidate;
+    private bool _dragging;
+    private POINT _dragOrigin;
+    private uint _lastDragNotifyTime;
+    private const int DragThresholdPx = 6;
+
+    public bool DoubleClickEnabled { get; set; } = true;
+    public bool MarqueeEnabled { get; set; } = true;
+
     public event Action? DoubleClicked;
+    public event Action<POINT, POINT>? MarqueeUpdated;
+    public event Action<POINT, POINT>? MarqueeEnded;
 
     public DesktopDoubleClickHook(Dispatcher ui)
     {
@@ -68,27 +80,85 @@ internal sealed class DesktopDoubleClickHook : IDisposable
 
     private IntPtr HookProc(int nCode, IntPtr wParam, IntPtr lParam)
     {
-        if (nCode >= 0 && wParam == WM_LBUTTONDOWN)
+        if (nCode >= 0)
         {
-            var info = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
-            // 判定範囲は Windows のダブルクリック矩形（SM_CXDOUBLECLK × SM_CYDOUBLECLK）を少し広めに取る
-            bool isDouble = _hasLast
-                && unchecked(info.time - _lastTime) <= GetDoubleClickTime()
-                && Math.Abs(info.pt.X - _lastPt.X) <= GetSystemMetrics(SM_CXDOUBLECLK)
-                && Math.Abs(info.pt.Y - _lastPt.Y) <= GetSystemMetrics(SM_CYDOUBLECLK);
+            int msg = wParam.ToInt32();
+            if (msg == WM_LBUTTONDOWN)
+            {
+                var info = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
 
-            if (isDouble)
-            {
-                _hasLast = false;
-                var pt = info.pt;
-                if (Interlocked.Exchange(ref _checking, 1) == 0)
-                    ThreadPool.QueueUserWorkItem(_ => Check(pt));
+                if (MarqueeEnabled)
+                {
+                    // デスクトップ表面で押し始めたときだけマーキー候補にする（高速なクラス判定のみ）
+                    var hwnd = WindowFromPoint(info.pt);
+                    if (Desktop.IsDesktopSurface(hwnd, out _))
+                    {
+                        _dragCandidate = true;
+                        _dragging = false;
+                        _dragOrigin = info.pt;
+                        _lastDragNotifyTime = info.time;
+                    }
+                    else
+                    {
+                        _dragCandidate = false;
+                        _dragging = false;
+                    }
+                }
+
+                if (DoubleClickEnabled)
+                {
+                    // 判定範囲は Windows のダブルクリック矩形（SM_CXDOUBLECLK × SM_CYDOUBLECLK）
+                    bool isDouble = _hasLast
+                        && unchecked(info.time - _lastTime) <= GetDoubleClickTime()
+                        && Math.Abs(info.pt.X - _lastPt.X) <= GetSystemMetrics(SM_CXDOUBLECLK)
+                        && Math.Abs(info.pt.Y - _lastPt.Y) <= GetSystemMetrics(SM_CYDOUBLECLK);
+
+                    if (isDouble)
+                    {
+                        _hasLast = false;
+                        _dragCandidate = false;
+                        _dragging = false;
+                        var pt = info.pt;
+                        if (Interlocked.Exchange(ref _checking, 1) == 0)
+                            ThreadPool.QueueUserWorkItem(_ => Check(pt));
+                    }
+                    else
+                    {
+                        _hasLast = true;
+                        _lastTime = info.time;
+                        _lastPt = info.pt;
+                    }
+                }
             }
-            else
+            else if (msg == WM_MOUSEMOVE && _dragCandidate)
             {
-                _hasLast = true;
-                _lastTime = info.time;
-                _lastPt = info.pt;
+                var info = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
+                if (!_dragging
+                    && (Math.Abs(info.pt.X - _dragOrigin.X) >= DragThresholdPx
+                        || Math.Abs(info.pt.Y - _dragOrigin.Y) >= DragThresholdPx))
+                {
+                    _dragging = true;
+                }
+                if (_dragging && unchecked(info.time - _lastDragNotifyTime) >= 16)
+                {
+                    _lastDragNotifyTime = info.time;
+                    var origin = _dragOrigin;
+                    var cur = info.pt;
+                    _ui.BeginInvoke(() => MarqueeUpdated?.Invoke(origin, cur));
+                }
+            }
+            else if (msg == WM_LBUTTONUP && _dragCandidate)
+            {
+                bool wasDragging = _dragging;
+                var origin = _dragOrigin;
+                _dragCandidate = false;
+                _dragging = false;
+                if (wasDragging)
+                {
+                    var info = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
+                    var end = info.pt;
+                    _ui.BeginInvoke(() => MarqueeEnded?.Invoke(origin, end));
+                }
             }
         }
         return CallNextHookEx(_hook, nCode, wParam, lParam);

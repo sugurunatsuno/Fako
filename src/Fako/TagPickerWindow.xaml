@@ -1,0 +1,40 @@
+<Window x:Class="Fako.TagPickerWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Rustyfiles のタグを選択" Width="380" Height="420" MinWidth="320" MinHeight="320"
+        Icon="Assets/fako.ico"
+        ThemeMode="System" WindowStartupLocation="CenterScreen"
+        FontFamily="Yu Gothic UI" FontSize="13">
+    <DockPanel Margin="16">
+        <TextBlock DockPanel.Dock="Top" TextWrapping="Wrap" Opacity="0.8" Margin="0,0,0,10"
+                   Text="フェンスに表示する Rustyfiles のタグを選択します。このフェンスにファイルをドロップすると、自動的にそのタグが付与されます。" />
+
+        <DockPanel DockPanel.Dock="Bottom" Margin="0,12,0,0" LastChildFill="False">
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                <Button x:Name="OkButton" Content="OK" MinWidth="84" IsDefault="True" Click="OnOk"
+                        Style="{DynamicResource AccentButtonStyle}" />
+                <Button Content="キャンセル" MinWidth="84" Margin="8,0,0,0" IsCancel="True" />
+            </StackPanel>
+        </DockPanel>
+
+        <DockPanel DockPanel.Dock="Bottom" Margin="0,10,0,0">
+            <Button DockPanel.Dock="Right" Content="新しいタグを追加" Margin="6,0,0,0" Click="OnAddNewTag" />
+            <TextBox x:Name="NewTagNameBox" VerticalContentAlignment="Center" Padding="6,4"
+                     ToolTip="新しいタグ名を入力" />
+        </DockPanel>
+
+        <ListBox x:Name="TagList" MouseDoubleClick="OnTagDoubleClick" SelectionChanged="OnSelectionChanged">
+            <ListBox.ItemTemplate>
+                <DataTemplate>
+                    <DockPanel Margin="2,4">
+                        <TextBlock DockPanel.Dock="Right" Text="{Binding CountText}" Opacity="0.65"
+                                   FontSize="12" VerticalAlignment="Center" Margin="8,0,0,0" />
+                        <Ellipse DockPanel.Dock="Left" Width="12" Height="12" Fill="{Binding Color}"
+                                 VerticalAlignment="Center" Margin="0,0,10,0" />
+                        <TextBlock Text="{Binding Name}" VerticalAlignment="Center" FontWeight="SemiBold" />
+                    </DockPanel>
+                </DataTemplate>
+            </ListBox.ItemTemplate>
+        </ListBox>
+    </DockPanel>
+</Window>

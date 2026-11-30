@@ -15,7 +15,7 @@ namespace Fako.Interop;
 /// </summary>
 internal static class ShellIcons
 {
-    private sealed record Meta(string Name, bool Exists, bool IsFolder, string TypeName, long? Size, DateTime? Modified);
+    private sealed record Meta(string Name, bool Exists, bool IsFolder, string TypeName, long? Size, DateTime? Modified, DateTime? Created, string SyncStatus);
 
     private readonly record struct IconKey(string Path, int Size, bool Virtual = false);
     private sealed class IconKeyComparer : IEqualityComparer<IconKey>
@@ -34,12 +34,25 @@ internal static class ShellIcons
     private static long ImageWeight(ImageSource? icon) => icon is BitmapSource b
         ? Math.Max(1, (long)b.PixelWidth * b.PixelHeight * 4) : 1;
 
-    public static FenceItem CreateItem(string path, int iconPx)
+    public static FenceItem CreateItem(string path, int iconPx, bool includeGit = false, bool includeGitCommit = false)
     {
         var iconGeneration = IconCache.Generation;
         var meta = GetMeta(path);
         var icon = GetIcon(path, iconPx, meta.Exists, iconGeneration);
-        return new FenceItem(path, meta.Name, meta.Exists, meta.IsFolder, meta.TypeName, meta.Size, meta.Modified, icon);
+        var tags = (!FolderListing.IsShellItem(path) && !FolderListing.IsAppItem(path))
+            ? RustyfilesBridge.GetTagsForPath(path)
+            : (IReadOnlyList<RustyfilesTagDef>)Array.Empty<RustyfilesTagDef>();
+        var git = includeGit && meta.Exists ? GitStatusReader.GetInfo(path, includeGitCommit) : default;
+        return new FenceItem(
+            path, meta.Name, meta.Exists, meta.IsFolder, meta.TypeName, meta.Size, meta.Modified, icon,
+            created: meta.Created,
+            tags: tags,
+            syncStatus: meta.SyncStatus,
+            gitStatus: git.Status ?? "",
+            gitMessage: git.Message ?? "",
+            gitAuthor: git.Author ?? "",
+            gitDate: git.Date ?? "",
+            gitHash: git.Hash ?? "");
     }
 
     private const int BulkIconFetchThreshold = 48;
@@ -49,7 +62,7 @@ internal static class ShellIcons
 
     private static FenceItem CreateAppItem(AppEntry entry, int iconPx, long metaGeneration, long iconGeneration)
     {
-        MetaCache.SetIfCurrent(metaGeneration, entry.ParsingPath, new Meta(entry.DisplayName, true, false, "アプリケーション", null, null));
+        MetaCache.SetIfCurrent(metaGeneration, entry.ParsingPath, new Meta(entry.DisplayName, true, false, "アプリケーション", null, null, null, ""));
         var icon = GetIcon(entry.ParsingPath, iconPx, true, iconGeneration);
         return new FenceItem(entry.ParsingPath, entry.DisplayName, true, false, "アプリケーション", null, null, icon);
     }
@@ -223,7 +236,7 @@ internal static class ShellIcons
         {
             if (MetaCache.TryGetValue(path, out var shellCached)) return shellCached;
             var shellName = GetDisplayName(path);
-            var shellMeta = new Meta(shellName ?? path, shellName != null, true, "システム フォルダー", null, null);
+            var shellMeta = new Meta(shellName ?? path, shellName != null, true, "システム フォルダー", null, null, null, "");
             MetaCache.SetIfCurrent(generation, path, shellMeta);
             return shellMeta;
         }
@@ -234,7 +247,7 @@ internal static class ShellIcons
             if (MetaCache.TryGetValue(path, out var appCached)) return appCached;
             var appId = FolderListing.ExtractAppId(path);
             var appName = ShellApps.GetDisplayName(appId);
-            var appMeta = new Meta(appName ?? appId, appName != null, false, "アプリケーション", null, null);
+            var appMeta = new Meta(appName ?? appId, appName != null, false, "アプリケーション", null, null, null, "");
             MetaCache.SetIfCurrent(generation, path, appMeta);
             return appMeta;
         }
@@ -244,10 +257,12 @@ internal static class ShellIcons
         if (MetaCache.TryGetValue(path, out var cached) && cached.Exists == exists)
             return cached;
 
-        string name = (exists ? GetDisplayName(path) : null) ?? FallbackName(path);
+        string name = ResolveDisplayName(path, exists, isFolder);
         string type = GetTypeName(path, exists, isFolder);
         long? size = null;
         DateTime? modified = null;
+        DateTime? created = null;
+        string syncStatus = "";
         try
         {
             if (exists && !isFolder)
@@ -255,18 +270,58 @@ internal static class ShellIcons
                 var fi = new FileInfo(path);
                 size = fi.Length;
                 modified = fi.LastWriteTime;
+                created = fi.CreationTime;
+                syncStatus = DetectSyncStatus(fi.Attributes);
             }
             else if (isFolder)
             {
-                modified = new DirectoryInfo(path).LastWriteTime;
+                var di = new DirectoryInfo(path);
+                modified = di.LastWriteTime;
+                created = di.CreationTime;
+                syncStatus = DetectSyncStatus(di.Attributes);
             }
         }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
 
-        var meta = new Meta(name, exists, isFolder, type, size, modified);
+        var meta = new Meta(name, exists, isFolder, type, size, modified, created, syncStatus);
         MetaCache.SetIfCurrent(generation, path, meta);
         return meta;
+    }
+
+    private static string ResolveDisplayName(string path, bool exists, bool isFolder)
+    {
+        if (App.Current?.Config.SyncRustyfilesAppearance == true && exists && !isFolder)
+        {
+            var rf = RustyfilesBridge.LoadSettings();
+            var fileName = Path.GetFileName(path.TrimEnd('\\', '/'));
+            if (!string.IsNullOrEmpty(fileName))
+            {
+                var ext = Path.GetExtension(fileName);
+                bool isLink = ext.Equals(".lnk", StringComparison.OrdinalIgnoreCase)
+                           || ext.Equals(".url", StringComparison.OrdinalIgnoreCase);
+                if (isLink) return Path.GetFileNameWithoutExtension(fileName);
+                return rf.ShowExtensions ? fileName : Path.GetFileNameWithoutExtension(fileName);
+            }
+        }
+        return (exists ? GetDisplayName(path) : null) ?? FallbackName(path);
+    }
+
+    /// <summary>OneDrive / クラウドファイルの属性から同期状態を判定する。</summary>
+    private static string DetectSyncStatus(FileAttributes attrs)
+    {
+        const uint RecallOnDataAccess = 0x00400000;
+        const uint RecallOnOpen = 0x00040000;
+        const uint Pinned = 0x00080000;
+        const uint Unpinned = 0x00100000;
+        uint raw = (uint)attrs;
+        if ((raw & (RecallOnDataAccess | RecallOnOpen)) != 0 || (attrs & FileAttributes.Offline) != 0)
+            return "☁ クラウド";
+        if ((raw & Pinned) != 0)
+            return "✓ 常に保持";
+        if ((raw & Unpinned) != 0)
+            return "✓ 同期済み";
+        return "";
     }
 
     private static ImageSource? GetIcon(string path, int px, bool exists, long generation)
