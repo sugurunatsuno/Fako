@@ -49,6 +49,7 @@ Stardock の **Fences** と同じ発想だが、次の点が違う。
 | 未整理 | デスクトップ（ユーザー＋パブリック、ごみ箱などのシステム項目も）のうち、どのフェンスにも入っていないもの。外からドロップするとデスクトップへ移動／コピー |
 | SSH | SFTP でつないだ先のフォルダーを表示・操作（2.7） |
 | 最近のファイル | 24 時間以内に更新されたファイルを仮想表示（デスクトップ・ダウンロード・スクリーンショット）。`RecentHours` で時間を変更できる |
+| タグ | Rustyfiles の `tags.json` でタグが付いたファイルをまとめて表示（2.18）。実体は移動しない |
 
 ### 2.2 表示と並べ替え
 
@@ -92,7 +93,7 @@ Win+D でデスクトップが前面に来たときだけ、デスクトップ�
 - **外観の設定画面**（フェンス右クリック →「外観の設定…」）: 背景色・濃さ、画面座標に固定された背景画像（選択・解除・濃さ・配置方式）、タイトルの背景・文字色・大きさ・太字・配置、
   枠の色・濃さ・太さ、角の丸み、アイテムの文字色・大きさ・影。変更はその場で実フェンスに反映、キャンセルで元に戻る。
 - 既定の外観／すべてのフェンスへの一括適用。
-- **設定画面**: 全般／スナップ／自動振り分け／外観／情報。
+- **設定画面**: 全般／スナップ／自動振り分け／外観／Rustyfiles 連携／情報。
 
 ### 2.6 タブ
 
@@ -204,6 +205,66 @@ FileSystemWatcher で変更を監視する。ドロップや削除は受け付�
 CI/CD（`.github/workflows/ci-cd.yml`）は main への push でビルド・テストし、
 `src/Fako/Fako.csproj` の `Version` に対応する Release が無ければ、
 `Fako.exe` / `Fako.exe.sha256` / `Fako-<version>-win-x64.zip` を添付して `v<version>` を作成する。
+
+### 2.18 Rustyfiles 連携
+
+Rustyfiles は同じ PC で動くファイル管理アプリ。Fako は `%APPDATA%\rustyfiles` の `settings.toml` を読み、
+`tags.json` は直接読み書きして連携する（`Interop/RustyfilesBridge.cs`）。
+
+**設定の取り込み（`settings.toml` は読むだけ）**
+
+| 取り込む | 取り込まない |
+|---|---|
+| サイズ表記（`binary_prefixes` / `decimal_sizes`）、拡張子表示、フォルダー優先、日付書式（`date_format`） | 隠しファイル／システムファイルの表示（Fako はエクスプローラーの表示設定に従う） |
+| 詳細表示の列構成（`[columns]`）、コンテキストメニューの項目（`[menu]`） | 背景（Mica） |
+| 外観（テーマ・アクセント色・背景の不透明度・コンパクト表示） | 行選択の見た目 |
+
+- `SyncRustyfilesAppearance` / `UseRustyfilesMenu`（既定はいずれも有効）。設定 →「Rustyfiles 連携」で切り替え、
+  外観の一括適用と詳細表示の既定列の取り込みもここから行う。
+- 読み取れない `settings.toml` は前回の内容を保持して警告をログに残し、起動は続行する。
+
+**タグの保存形式（`tags.json`）**
+
+```json
+{"defs":[{"id":1,"name":"Work","color":"#888888"}],"items":[{"path":"C:\\Docs\\plan.md","tags":[1]}],"next_id":2}
+```
+
+- BOM 無し UTF-8。`next_id` は保存時に「既存の最大 id + 1」へ揃える（Rustyfiles が値を検証するため）。
+- **Fako からはタグを 1 つも作らない。** `tags.json` が無いのは正常な状態で、Rustyfiles が最初にタグを付けたときに作られる。
+  タグはタグ選択のダイアログから作る（Rustyfiles 側で先に作ったタグもそのまま読む）。
+- パスの表記ゆれ（大文字小文字、`\\?\` 接頭辞、末尾のドット）は `Models/TagPath.cs` で吸収する。
+
+**書き込みと競合**
+
+- 書き込むのはユーザー操作のときだけ: タグの付与／解除、タグの作成、「存在しない項目のタグを整理」。
+- 一時ファイルに書いてから置換する（原子的）。置換の直前に `tags.json.bak` へ退避する。
+- 読んだ時点の指紋（更新日時＋長さ）を置換の直前に照合し、外部が更新していれば**その内容では上書きしない**。
+  読み直して操作をやり直し、最大 4 回で諦める。それでも競合するときは保存せず、トレイ通知で伝える。
+- 完全な排他ではないため、Rustyfiles と同時に操作したときは稀にやり直しを求められる。
+- 壊れた `tags.json`（型不正・不正な文字）を読んだときは**読み取り専用**に落とし、上書きしない。
+  Rustyfiles 側で保存し直すと回復する。
+
+**タグフェンス（`FenceMode.Tag`）**
+
+- 対象タグは `TagId`、名前の控えは `TagName`。タグの付いたパスを並べるだけで、実体は移動しない。
+- ドロップでタグを付与（シェル項目やアプリ一覧の項目は対象外）、`Delete` で解除。
+- **存在しないファイルは表示しない。** 実在判定は 3 値（実在／見つからない／判断できない）で行い、
+  オフラインやアクセス拒否は「接続できない項目が N 件あります」と状態行に出して一覧から隠す。
+- 「存在しない項目のタグを整理…」は**確実に消えたものだけ**を対象にし、保存の直前に再確認する。
+
+**監視**
+
+- `%APPDATA%\rustyfiles` を `FileSystemWatcher` で見るが、**`tags.json` の変更だけ**を再読み込みの契機にする。
+  ログ（`rustyfiles.log`）や `settings.toml`、`desktop-layout.json` の変更では作り直さない（`Models/WatcherPolicy.cs`）。
+- この監視を張るのは、タグフェンスがあるときと、詳細表示でタグ列を表示しているときだけ。
+- 起動時に `%APPDATA%\rustyfiles` がまだ無いこともあるため、作られたことを検知して監視を張り直す。
+
+**性能・失敗時の扱い**
+
+- タグ照合は一覧 1 回分の索引（`Models/RustyfilesTagIndex.cs`）を作って引く。パスごとに `items` 全件を走査しない。
+  5,000 件相当の計測で **1,625 ms → 2.07 ms**。
+- タグの読み書きは UI スレッドの外で行い（`TagWriteCoordinator`）、UI は止めない。
+- 失敗・競合のときは、付与済みに見える表示を残さないよう一覧を読み直してからトレイ通知で伝える。
 
 ---
 
@@ -378,6 +439,10 @@ Windows 11 Pro 25H2 / Core i5-10500 / 16 GB で測定。
 | `Models/Config.cs` | 設定のモデルと JSON の読み書き、旧形式からの移行 |
 | `Models/RuleEngine.cs` | 自動振り分けルールの評価 |
 | `Remote/` | SFTP セッション、SSH エージェントクライアント（RFC 9987 名前付きパイプ）、仮想ファイルのドラッグ、`~/.ssh/config` の読み取り |
+| `Interop/RustyfilesBridge.cs` | Rustyfiles の `settings.toml` / `tags.json` の読み書き、原子的な置換と競合の検出、Rustyfiles 本体の起動 |
+| `Models/RustyfilesConfig.cs` | `settings.toml` の解析と `tags.json` のモデル（タグ定義・付与・`next_id`）、詳細表示の列設定 |
+| `Models/RustyfilesTagIndex.cs` / `Models/TagPath.cs` / `Models/TagCleanupPlanner.cs` | 一覧 1 回分のタグ索引、パス表記の正規化、存在しない項目の整理 |
+| `Models/WatcherPolicy.cs` | 監視で反応する変更の絞り込み（`%APPDATA%\rustyfiles` では `tags.json` の変更だけを見る tags-only 監視） |
 
 
 
