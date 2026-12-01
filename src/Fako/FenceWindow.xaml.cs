@@ -1854,7 +1854,14 @@ public partial class FenceWindow : Window
             Dispatcher.BeginInvoke(() => ShowItemMenu(cursor: true), DispatcherPriority.Input);
             return;
         }
-        OpenWpfMenu(BuildFenceMenu());
+        // Rustyfiles 連携が有効ならフェンス本体のメニューも Rustyfiles 風にする
+        var menu = BuildFenceMenu();
+        if (App.Current.Config.UseRustyfilesMenu)
+        {
+            var rf = RustyfilesBridge.LoadSettings();
+            Controls.RustyfilesContextMenu.ApplyTo(menu, !string.Equals(rf.Theme, "light", StringComparison.OrdinalIgnoreCase));
+        }
+        OpenWpfMenu(menu);
     }
 
     /// <summary>

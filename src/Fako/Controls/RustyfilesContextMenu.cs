@@ -194,6 +194,32 @@ internal static class RustyfilesContextMenu
         return menu;
     }
 
+    /// <summary>
+    /// RustyfilesContextMenu.Build を経由せずに作られた既存の ContextMenu
+    /// （フェンス本体の右クリックメニューなど）を後から Rustyfiles 風に整える。
+    /// </summary>
+    public static void ApplyTo(ContextMenu menu, bool dark)
+    {
+        var p = MenuPalette.For(dark);
+        menu.Background = p.Bg;
+        menu.Foreground = p.Fg;
+        menu.BorderBrush = p.Border;
+        menu.BorderThickness = new Thickness(1);
+        menu.HasDropShadow = false;
+        menu.Template = BuildContextMenuTemplate(p);
+        ApplyItemStyle(menu.Items, p.ItemStyle);
+    }
+
+    /// <summary>ネストしたサブメニューまで再帰的にスタイルを適用する。</summary>
+    private static void ApplyItemStyle(ItemCollection items, Style style)
+    {
+        foreach (var item in items.OfType<MenuItem>())
+        {
+            item.Style = style;
+            ApplyItemStyle(item.Items, style);
+        }
+    }
+
     private static ControlTemplate BuildContextMenuTemplate(MenuPalette p)
     {
         var outer = new FrameworkElementFactory(typeof(Border));
