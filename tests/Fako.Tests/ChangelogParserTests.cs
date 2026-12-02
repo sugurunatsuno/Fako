@@ -77,6 +77,14 @@ public class ChangelogParserTests
     }
 
     [Fact]
+    public void TrailingNewline_DoesNotAddExtraSpacer()
+    {
+        // 末尾の改行は実在しない空行なので、余分な Spacer を生成しない
+        Assert.Single(ChangelogParser.Parse("段落1\n"));
+        Assert.Equal(2, ChangelogParser.Parse("段落1\r\n段落2\r\n").Count);
+    }
+
+    [Fact]
     public void RealChangelogShape_ParsesIntoExpectedKinds()
     {
         // CHANGELOG.md と同じ構造（タイトル＋バージョン見出し＋節見出し＋箇条書き）の通し確認
@@ -100,7 +108,6 @@ public class ChangelogParserTests
             ChangelogRowKind.Heading3,
             ChangelogRowKind.Bullet,
             ChangelogRowKind.Bullet,
-            ChangelogRowKind.Spacer,
         ], rows.Select(r => r.Kind));
     }
 }

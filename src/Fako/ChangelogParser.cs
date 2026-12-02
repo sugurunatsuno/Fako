@@ -28,7 +28,10 @@ internal static class ChangelogParser
     {
         var rows = new List<ChangelogRow>();
         var titleSkipped = false;
-        foreach (var raw in markdown.Split('\n'))
+        // 入力が改行で終わる場合、Split('\n') の最後の空要素は実在しない行なので無視する
+        var lines = markdown.Split('\n');
+        if (lines.Length > 0 && lines[^1].Length == 0) lines = lines[..^1];
+        foreach (var raw in lines)
         {
             var line = raw.TrimEnd('\r').TrimEnd();
             if (line.Length == 0)
