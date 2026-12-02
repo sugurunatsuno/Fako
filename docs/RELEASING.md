@@ -32,9 +32,11 @@ Fako の CI/CD は `.github/workflows/ci-cd.yml` で定義しています。main
 ## バージョンを上げてリリースする
 
 1. `src/Fako/Fako.csproj` の `<Version>` を更新する（例: `1.0.0` → `1.0.1`）。必要に応じて `DOCUMENTATION.md` などの版表記も合わせる
-2. 変更を main にマージする（または main へ push する）
-3. GitHub Actions の `ci-cd` ワークフローが成功したことを確認する
-4. Releases に `v<version>` が作られていることを確認する
+2. `CHANGELOG.md` の `## Unreleased` をバージョン付き見出しに置換する（例: `## Unreleased` → `## v1.0.1 (2026-12-15)`）。日付はその日の実コミット日（`git log -1 --format=%cs`）を入れる。エントリーは日付の新しい順（降順）に並べる
+   - 書き方の対応記法は `#/##/###` 見出し、`- ` 箇条書き、通常段落のみ。太字・インラインコード・ネストした箇条書きは ChangelogWindow では未対応なので使わない
+3. 変更を main にマージする（または main へ push する）
+4. GitHub Actions の `ci-cd` ワークフローが成功したことを確認する
+5. Releases に `v<version>` が作られていることを確認する
 
 リリースノートは、ダウンロード方法・「Windows 10/11 向け、.NET 不要」の案内を先頭に付け、その後に `--generate-notes` による自動生成ノートを連結したものになります。リリースタイトルは `Fako <version>` です。
 

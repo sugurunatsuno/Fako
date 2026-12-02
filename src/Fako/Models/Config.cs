@@ -240,6 +240,8 @@ public sealed class AppConfig
     public bool CheckForUpdates { get; set; } = true;
     /// <summary>「後で」を選んだバージョン（そのバージョンの自動通知を抑止）。</summary>
     public string? SkippedVersion { get; set; }
+    /// <summary>変更履歴（What's New）を表示済みのバージョン。更新後の最初の起動で新バージョンを検知する。</summary>
+    public string? LastSeenVersion { get; set; }
     /// <summary>デスクトップのアイコンをフェンスで管理するか。null = 旧設定から移行する。</summary>
     public DesktopIconMode? IconMode { get; set; }
 

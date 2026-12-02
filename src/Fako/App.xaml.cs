@@ -88,6 +88,9 @@ public partial class App : Application
         }
         try { AutoStart.Migrate(); AutoStart.RefreshPath(); ShellContextMenuRegistrar.RefreshPathIfRegistered(); }
         catch (Exception ex) { Log.Error("自動起動・コンテキストメニューの更新に失敗", ex); }
+        // 初回インストール（config.json がまだ無い）と導入前ユーザーを区別するため、
+        // 設定を読み込む前にファイルの存在を記録しておく
+        bool configExisted = File.Exists(Store.FilePath);
         Config = LoadConfigWithRetry();
         if (_startupAborted) return;
 
@@ -110,7 +113,7 @@ public partial class App : Application
         if (addPortalArg != null)
             Dispatcher.BeginInvoke(() => AddPortalFromExternal(addPortalArg), DispatcherPriority.ApplicationIdle);
 
-        // テスト用: FAKO_OPEN=settings[:タブ番号] / style で起動時に画面を開く（旧名 KAKOI_OPEN も可）
+        // テスト用: FAKO_OPEN=settings[:タブ番号] / style / changelog で起動時に画面を開く（旧名 KAKOI_OPEN も可）
         var openRequest = Environment.GetEnvironmentVariable("FAKO_OPEN")
             ?? Environment.GetEnvironmentVariable("KAKOI_OPEN");
         switch (openRequest?.Split(':'))
@@ -118,6 +121,9 @@ public partial class App : Application
             case ["settings", var tab]: OpenSettings(int.TryParse(tab, out var t) ? t : 0); break;
             case ["settings"]: OpenSettings(); break;
             case ["style"] when _windows.Count > 0: StyleEditorWindow.ShowFor(_windows[0]); break;
+            case ["changelog"]:
+                Dispatcher.BeginInvoke(ShowChangelog, DispatcherPriority.ApplicationIdle);
+                break;
             case ["tabscript"]:
                 Dispatcher.BeginInvoke(() => _windows.FirstOrDefault(w => w.Pages.Count >= 3)?.DebugTabScript(),
                     DispatcherPriority.ApplicationIdle);
@@ -164,6 +170,50 @@ public partial class App : Application
             timer.Tick += (_, _) => { timer.Stop(); CheckForUpdates(manual: false); };
             timer.Start();
         }
+
+        ShowWhatsNewIfUpdated(configExisted);
+    }
+
+    private ChangelogWindow? _changelog;
+
+    /// <summary>
+    /// 変更履歴（What's New）ウィンドウを出す。既に開いているときは前面に出すだけ。
+    /// トレイメニュー・自動表示（ShowWhatsNewIfUpdated）・FAKO_OPEN=changelog の共通窓口。
+    /// </summary>
+    public void ShowChangelog()
+    {
+        if (_changelog is { } existing)
+        {
+            existing.Activate();
+            return;
+        }
+        var window = new ChangelogWindow();
+        _changelog = window;
+        window.Closed += (_, _) => _changelog = null;
+        window.Show();
+        window.Activate();
+    }
+
+    /// <summary>
+    /// 更新後に初めて起動されたとき、変更履歴（What's New）を表示する。
+    /// 表示の有無と LastSeenVersion（水位）の更新は WhatsNew の純粋関数に任せる。
+    /// </summary>
+    private void ShowWhatsNewIfUpdated(bool configExisted)
+    {
+        string current = UpdateService.CurrentVersion.ToString();
+        bool show = WhatsNew.ShouldShow(Config.LastSeenVersion, current, configExisted);
+
+        // 表示しないときも水位は更新する（新しいバージョンの記録と壊れた値の修復。
+        // ダウングレードでは水位を下げない）。値が変わったときだけ保存する。
+        var next = WhatsNew.NextLastSeen(Config.LastSeenVersion, current);
+        if (next != Config.LastSeenVersion)
+        {
+            Config.LastSeenVersion = next;
+            SaveSoon();
+        }
+
+        if (show)
+            Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, ShowChangelog);
     }
 
     // ------------------------------------------------------------------
