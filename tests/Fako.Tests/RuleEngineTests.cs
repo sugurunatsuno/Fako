@@ -173,6 +173,18 @@ public class RuleEngineTests : IDisposable
         Assert.Equal(expected, RuleEngine.Matches(Rule(RuleKind.Regex, pattern), path));
     }
 
+    [Theory]
+    [InlineData(RuleKind.NamePattern, "report.*")]
+    [InlineData(RuleKind.Regex, @"^report\.")]
+    public void Matches_NameRulesDoNotDependOnFileTypeOrExistence(RuleKind kind, string pattern)
+    {
+        var rule = Rule(kind, pattern);
+        var directory = Directory.CreateDirectory(Path.Combine(_tempDir, "report.dir"));
+        Assert.True(RuleEngine.Matches(rule, directory.FullName + "\\"));
+        Assert.True(RuleEngine.Matches(rule, Path.Combine(_tempDir, "report.missing")));
+        Assert.False(RuleEngine.Matches(rule, Path.Combine(directory.FullName, "other.txt")));
+    }
+
     [Fact]
     public void Matches_InvalidRegex_ReturnsFalseInsteadOfThrowing()
     {

@@ -62,14 +62,14 @@ internal static class RuleEngine
     public static bool Matches(SortRule rule, string path)
     {
         var name = Path.GetFileName(path.TrimEnd('\\'));
-        bool isFolder = Directory.Exists(path);
-        var ext = isFolder ? "" : Path.GetExtension(name).TrimStart('.');
 
         switch (rule.Kind)
         {
             case RuleKind.Extension:
-                return !isFolder && SplitPatterns(rule.Pattern)
-                    .Any(p => Cmp.Equals(p.TrimStart('*').TrimStart('.'), ext));
+                if (Directory.Exists(path)) return false;
+                var extension = Path.GetExtension(name).TrimStart('.');
+                return SplitPatterns(rule.Pattern)
+                    .Any(p => Cmp.Equals(p.TrimStart('*').TrimStart('.'), extension));
 
             case RuleKind.NamePattern:
                 return SplitPatterns(rule.Pattern)
@@ -77,11 +77,12 @@ internal static class RuleEngine
 
             case RuleKind.Category:
                 if (!Enum.TryParse<FileCategory>(rule.Pattern, out var cat)) return false;
+                if (Directory.Exists(path)) return cat == FileCategory.Folder;
+                var ext = Path.GetExtension(name).TrimStart('.');
                 return cat switch
                 {
-                    FileCategory.Folder => isFolder,
-                    FileCategory.Shortcut => !isFolder && (Cmp.Equals(ext, "lnk") || Cmp.Equals(ext, "url")),
-                    _ => !isFolder && CategoryExtensions.TryGetValue(cat, out var exts) && exts.Contains(ext, Cmp),
+                    FileCategory.Shortcut => Cmp.Equals(ext, "lnk") || Cmp.Equals(ext, "url"),
+                    _ => CategoryExtensions.TryGetValue(cat, out var exts) && exts.Contains(ext, Cmp),
                 };
 
             case RuleKind.Regex:

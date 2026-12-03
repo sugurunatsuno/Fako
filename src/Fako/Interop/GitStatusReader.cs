@@ -113,12 +113,13 @@ internal static class GitStatusReader
         return loaded;
     }
 
-    private static string? FindGitRoot(string dir)
+    internal static string? FindGitRoot(string dir)
     {
         var cur = dir;
         for (int i = 0; i < 20 && !string.IsNullOrEmpty(cur); i++)
         {
-            if (Directory.Exists(Path.Combine(cur, ".git")) || File.Exists(Path.Combine(cur, ".git")))
+            // 通常のリポジトリはディレクトリ、worktree はファイル。各階層を一度だけ問い合わせる。
+            if (Path.Exists(Path.Combine(cur, ".git")))
                 return cur;
             cur = Path.GetDirectoryName(cur);
         }
