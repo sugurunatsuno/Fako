@@ -39,7 +39,8 @@ public sealed class FenceItemTests
         gitMessage: "件名を直した",
         gitAuthor: "作者",
         gitDate: "2026-01-02",
-        gitHash: "abc1234");
+        gitHash: "abc1234",
+        iconPx: 192);
 
     [Fact]
     public void WithIcon_ReplacesOnlyTheIcon()
@@ -79,6 +80,19 @@ public sealed class FenceItemTests
         Assert.Equal("作者", updated.GitAuthor);
         Assert.Equal("2026-01-02", updated.GitDate);
         Assert.Equal("abc1234", updated.GitHash);
+        Assert.Equal(192, updated.IconPx);
+    }
+
+    [Fact]
+    public void WithIcon_RecordsTheIconSize()
+    {
+        var item = CreateItem(new DrawingImage());
+
+        var updated = item.WithIcon(new DrawingImage(), 64);
+
+        Assert.Equal(64, updated.IconPx);
+        // サイズを渡さない差し替えは、元の取得サイズを引き継ぐ。
+        Assert.Equal(64, updated.WithIcon(new DrawingImage()).IconPx);
     }
 
     /// <summary>

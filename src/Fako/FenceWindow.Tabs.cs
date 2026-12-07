@@ -54,6 +54,8 @@ public partial class FenceWindow
                 Opacity = active ? 1 : 0.7,
                 Effect = ItemTextEffect,
             };
+            // 影付きの文字はソフトウェア描画で毎フレーム作り直すと重い。内容が変わるまで使い回す。
+            RenderOptions.SetCachingHint(text, CachingHint.Cache);
             var tab = new Border
             {
                 Child = text,

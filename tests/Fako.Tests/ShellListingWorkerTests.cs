@@ -63,4 +63,45 @@ public sealed class ShellListingWorkerTests
         await blocker;
         Assert.False(ran);
     }
+
+    [Fact]
+    public async Task Map_returns_results_in_input_order()
+    {
+        var input = Enumerable.Range(0, 50).ToArray();
+
+        var result = await ShellListingWorker.MapAsync(input, i => i * 2, CancellationToken.None);
+
+        Assert.Equal(input.Select(i => i * 2), result);
+    }
+
+    [Fact]
+    public async Task Map_returns_empty_for_empty_input()
+    {
+        var result = await ShellListingWorker.MapAsync(Array.Empty<int>(), i => i, CancellationToken.None);
+
+        Assert.Empty(result);
+    }
+
+    [Fact]
+    public async Task Map_runs_on_a_worker_thread()
+    {
+        var caller = Environment.CurrentManagedThreadId;
+
+        var threads = await ShellListingWorker.MapAsync(
+            Enumerable.Range(0, 8).ToArray(),
+            _ => Environment.CurrentManagedThreadId,
+            CancellationToken.None);
+
+        Assert.All(threads, id => Assert.NotEqual(caller, id));
+    }
+
+    [Fact]
+    public async Task Map_honors_a_cancelled_token()
+    {
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            ShellListingWorker.MapAsync(new[] { 1, 2, 3 }, i => i, cts.Token));
+    }
 }

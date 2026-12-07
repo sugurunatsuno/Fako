@@ -27,6 +27,10 @@ public partial class FenceWindow
 
     private RemoteSession? CurrentSession => _sessions.GetValueOrDefault(Config.Id);
     private string? _remoteDir;
+    /// <summary>最後に一覧へ反映したディレクトリ。移動したときだけスクロール位置を先頭へ戻す。</summary>
+    private string? _remoteListingDir;
+    /// <summary>最後に一覧へ反映したアイコンの表示サイズ。変わったら画像を取り直す。</summary>
+    private int _remoteIconPx;
     private readonly Dictionary<string, RemoteEntry> _remoteEntries = new(StringComparer.Ordinal);
     private CancellationTokenSource? _listCts;
     private DispatcherTimer? _remotePollTimer;
@@ -135,9 +139,30 @@ public partial class FenceWindow
                 _remoteEntries[e.FullName] = e;
                 loaded.Add(ShellIcons.CreateVirtualItem(e.FullName, e.Name, e.IsDirectory, e.Length, e.LastWriteTime, _iconPx));
             }
-            _items.Clear();
-            foreach (var item in Sort(loaded)) _items.Add(item);
-            foreach (var item in _items.Where(i => selected.Contains(i.Path))) ItemsList.SelectedItems.Add(item);
+
+            var ordered = Sort(loaded).ToList();
+            // 同じフォルダーの再取得（60 秒の定期更新・F5）は差分で反映する。毎回 Clear すると
+            // コンテナーとスクロール位置が捨てられ、内容が同じでも一瞬ちらつく。
+            // フォルダーを移動したときと、表示サイズが変わったとき（アイコンを取り直す）だけ
+            // 一覧を作り直す。
+            bool sameDirectory = string.Equals(_remoteListingDir, dir, StringComparison.Ordinal);
+            bool sameIconSize = _remoteIconPx == _iconPx;
+            if (sameDirectory && sameIconSize)
+            {
+                _items.Apply(ordered);
+            }
+            else
+            {
+                _items.Clear();
+                foreach (var item in ordered) _items.Add(item);
+            }
+            _remoteListingDir = dir;
+            _remoteIconPx = _iconPx;
+            if (selected.Count > 0)
+            {
+                foreach (var item in _items.Where(i => selected.Contains(i.Path) && !ItemsList.SelectedItems.Contains(i)))
+                    ItemsList.SelectedItems.Add(item);
+            }
 
             EmptyHint.Text = "このフォルダーは空です\nファイルをドロップするとアップロードします";
             EmptyHint.Visibility = _items.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -154,6 +179,9 @@ public partial class FenceWindow
             if (quiet) return; // 定期更新の失敗では表示を消さない
             _items.Clear();
             _remoteEntries.Clear();
+            // 次に同じフォルダーへつながったときは、改めて一覧を作り直す。
+            _remoteListingDir = null;
+            _remoteIconPx = 0;
             if (ex is HostKeyMismatchException or CredentialCancelledException or SshAgentException) DisposeSession(Config.Id);
             EmptyHint.Text = RemoteUi.Describe(ex) + "\n\n右クリック →「接続設定…」で見直すか、F5 でやり直してください。";
             EmptyHint.Visibility = Visibility.Visible;
@@ -473,6 +501,8 @@ public partial class FenceWindow
         _listCts?.Cancel();
         DisposeSession(Config.Id);
         _remoteDir = null;
+        _remoteListingDir = null;
+        _remoteIconPx = 0;
         _remoteEntries.Clear();
     }
 
@@ -628,27 +658,33 @@ public partial class FenceWindow
     private DragDropEffects GetRemoteDropEffect(DragEventArgs e)
     {
         if (_remoteDir == null) return DragDropEffects.None;
-        if (RemotePathsOf(e) is { } remotePaths)
+        var payload = GetDragPayload(e);
+        if (payload.RemotePaths is { } remotePaths)
         {
             // 同じ SSH フェンスの中で、フォルダーの上へ → 移動
-            if (RemoteDataObject.ReadText(e.Data, SourceFenceFormat) != Config.Id) return DragDropEffects.None;
+            if (payload.Source != Config.Id) return DragDropEffects.None;
             var target = RemoteDropTarget(e);
-            return target != _remoteDir && target != null && !remotePaths.Contains(target) ? DragDropEffects.Move : DragDropEffects.None;
+            return target != _remoteDir && target != null && !remotePaths.Contains(target)
+                ? DragDropEffects.Move : DragDropEffects.None;
         }
-        var local = DroppedPaths(e).Where(p => File.Exists(p) || Directory.Exists(p)).ToArray();
-        return local.Length > 0 ? DragDropEffects.Copy : DragDropEffects.None;
+
+        if (payload.Paths.Length == 0) return DragDropEffects.None;
+        // ローカルの実体確認は重いので、1 回のドラッグにつき 1 回だけ行う。
+        payload.HasLocalFiles ??= payload.Paths.Any(p => File.Exists(p) || Directory.Exists(p));
+        return payload.HasLocalFiles.Value ? DragDropEffects.Copy : DragDropEffects.None;
     }
 
     private void OnRemoteDrop(DragEventArgs e)
     {
+        var payload = GetDragPayload(e);
         var target = RemoteDropTarget(e);
         if (target == null) return;
-        if (RemotePathsOf(e) is { } remotePaths)
+        if (payload.RemotePaths is { } remotePaths)
         {
             RemoteMove(remotePaths, target);
             return;
         }
-        var local = DroppedPaths(e).Where(p => File.Exists(p) || Directory.Exists(p)).ToArray();
+        var local = payload.Paths.Where(p => File.Exists(p) || Directory.Exists(p)).ToArray();
         if (local.Length > 0) _ = RemoteUpload(local, target);
     }
 

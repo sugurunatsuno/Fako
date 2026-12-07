@@ -60,7 +60,8 @@ internal static class ShellIcons
             gitMessage: git.Message ?? "",
             gitAuthor: git.Author ?? "",
             gitDate: git.Date ?? "",
-            gitHash: git.Hash ?? "");
+            gitHash: git.Hash ?? "",
+            iconPx: iconPx);
     }
 
     private const int BulkIconFetchThreshold = 48;
@@ -82,7 +83,8 @@ internal static class ShellIcons
     {
         MetaCache.SetIfCurrent(metaGeneration, entry.ParsingPath, new Meta(entry.DisplayName, true, false, "アプリケーション", null, null, null, ""));
         var icon = GetIcon(entry.ParsingPath, iconPx, true, iconGeneration);
-        return new FenceItem(entry.ParsingPath, entry.DisplayName, true, false, "アプリケーション", null, null, icon);
+        return new FenceItem(entry.ParsingPath, entry.DisplayName, true, false, "アプリケーション", null, null, icon,
+            iconPx: iconPx);
     }
 
     /// <summary>
@@ -134,6 +136,13 @@ internal static class ShellIcons
     private static bool HasAppIcon(string parsingPath, int px) =>
         IconCache.TryGetValue(new IconKey(parsingPath, px), out _);
 
+    /// <summary>
+    /// このパス・サイズのアイコンがまだキャッシュに載っているか。
+    /// 一覧の再読み込みで既存のアイコンを使い回してよいか（無効化されていないか）の判定に使う。
+    /// </summary>
+    internal static bool HasCachedIcon(string path, int px) =>
+        px > 0 && IconCache.TryGetValue(new IconKey(path, px), out _);
+
     private static void SetIcon(long generation, IconKey key, ImageSource? icon) =>
         IconCache.SetIfCurrent(generation, key, icon, ImageWeight(icon));
 
@@ -167,7 +176,8 @@ internal static class ShellIcons
             icon = GetSystemImageListIcon(probe, isFolder, listId);
             SetIcon(iconGeneration, iconKey, icon);
         }
-        return new FenceItem(id, name, true, isFolder, type, isFolder ? null : size, modified, icon);
+        return new FenceItem(id, name, true, isFolder, type, isFolder ? null : size, modified, icon,
+            iconPx: iconPx);
     }
 
     /// <summary>システムのイメージリスト（32／48／256px）から、拡張子に対応するアイコンを取り出す。</summary>

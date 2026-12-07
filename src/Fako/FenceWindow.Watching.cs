@@ -21,6 +21,9 @@ public partial class FenceWindow
     /// <summary>ディレクトリの存在確認（背景スレッド）が走っているか。二重に始めない。</summary>
     private bool _tagsDirCheckBusy;
 
+    /// <summary>Rustyfiles ディレクトリが無いまま再試行した回数（待ち時間を指数的に伸ばす）。</summary>
+    private int _tagsDirRetryAttempts;
+
     /// <summary>
     /// 壊れた監視（<see cref="FileSystemWatcher.Error"/>）を張り直すときの待ち時間と上限。
     /// 監視は壊れると復帰しないため作り直すが、相手が回復していない間に即座に繰り返さないよう、
@@ -216,19 +219,29 @@ public partial class FenceWindow
         EffectiveDetailColumns().Any(c => c.Id == DetailColumnId.Tags && c.Visible);
 
     /// <summary>
-    /// %APPDATA%\rustyfiles が作られるのを待つ。存在確認は数秒に 1 回だけで、見つかったら
-    /// <see cref="SetupWatchers"/> を呼び直して実際の監視を張る（負荷は無視できる範囲）。
+    /// %APPDATA%\rustyfiles が作られるのを待つ。存在確認は最初は数秒おきだが、見つからないままなら
+    /// 間隔を伸ばして（最大 5 分）常駐時の無駄な起こし続けを減らす。見つかったら
+    /// <see cref="SetupWatchers"/> を呼び直して実際の監視を張る。
     /// </summary>
     private void ScheduleTagsDirRetry()
     {
         if (_tagsDirRetry is null)
         {
-            var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
+            var timer = new DispatcherTimer();
             timer.Tick += OnTagsDirRetryTick;
             _tagsDirRetry = timer;
         }
+
+        // 5 秒 → 10 秒 → 20 秒 → 40 秒 → 60 秒（上限）。Rustyfiles を使わない環境で
+        // フェンスごとに 5 秒おきのタイマーが永久に動き続けるのを避ける。
+        int doublings = Math.Min(_tagsDirRetryAttempts, 4);
+        long ticks = Math.Min(TagsDirRetryMax.Ticks, TagsDirRetryInitial.Ticks << doublings);
+        _tagsDirRetry.Interval = TimeSpan.FromTicks(ticks);
         if (!_tagsDirRetry.IsEnabled) _tagsDirRetry.Start();
     }
+
+    private static readonly TimeSpan TagsDirRetryInitial = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan TagsDirRetryMax = TimeSpan.FromSeconds(60);
 
     private void StopTagsDirRetry()
     {
@@ -256,8 +269,18 @@ public partial class FenceWindow
         {
             _tagsDirCheckBusy = false;
         }
-        if (_listingClosed || !exists) return;
+        if (_listingClosed) return;
+        if (!exists)
+        {
+            // まだ無い。次の確認までの間隔を伸ばす（Tick 中に Interval を変えても
+            // 反映されない場合があるため、いったん止めて張り直す）。
+            _tagsDirRetryAttempts++;
+            StopTagsDirRetry();
+            ScheduleTagsDirRetry();
+            return;
+        }
 
+        _tagsDirRetryAttempts = 0;
         // SetupWatchers がタイマーを止めて、今度はディレクトリ自体を監視する
         SetupWatchers();
         RustyfilesBridge.InvalidateTagsCache();

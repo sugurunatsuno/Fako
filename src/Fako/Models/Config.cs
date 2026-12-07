@@ -577,7 +577,8 @@ public sealed class FenceItem
         string gitMessage = "",
         string gitAuthor = "",
         string gitDate = "",
-        string gitHash = "")
+        string gitHash = "",
+        int iconPx = 0)
     {
         Path = path;
         Name = name;
@@ -595,6 +596,7 @@ public sealed class FenceItem
         GitAuthor = gitAuthor;
         GitDate = gitDate;
         GitHash = gitHash;
+        IconPx = iconPx;
     }
 
     public string Path { get; }
@@ -615,6 +617,12 @@ public sealed class FenceItem
     public string GitHash { get; }
 
     /// <summary>
+    /// <see cref="Icon"/> を取得したときの表示サイズ（px）。0 は未取得。
+    /// 一覧を再読み込みするときに、同じサイズのアイコンを使い回してよいかの判定に使う。
+    /// </summary>
+    public int IconPx { get; }
+
+    /// <summary>
     /// アイコンだけを差し替えた新しい項目を返す（ほかのフィールドはすべてそのまま引き継ぐ）。
     /// <para>
     /// この型は不変なので、一部だけ変えた項目を作るときはこれを使う。フィールドを並べ直して
@@ -622,7 +630,10 @@ public sealed class FenceItem
     /// タグや Git の列が消えていた）。フィールドを足したときもここだけ直せば全経路に効く。
     /// </para>
     /// </summary>
-    public FenceItem WithIcon(ImageSource? icon) => new(
+    public FenceItem WithIcon(ImageSource? icon) => WithIcon(icon, IconPx);
+
+    /// <summary>アイコンを差し替え、その取得サイズも記録する。</summary>
+    public FenceItem WithIcon(ImageSource? icon, int iconPx) => new(
         Path, Name, Exists, IsFolder, TypeName, Size, Modified, icon,
         created: Created,
         tags: Tags,
@@ -631,7 +642,8 @@ public sealed class FenceItem
         gitMessage: GitMessage,
         gitAuthor: GitAuthor,
         gitDate: GitDate,
-        gitHash: GitHash);
+        gitHash: GitHash,
+        iconPx: iconPx);
 
     public double Opacity => Exists ? 1.0 : 0.45;
 

@@ -29,6 +29,11 @@ public partial class FenceWindow
     private int _tagUnreachable = -1;
     private VirtualizingWrapPanel? _itemsPanel;
     private IconLoadState? _iconLoad;
+    /// <summary>直前にアイコン読み込みの対象にした一覧と、実体化していた範囲（レイアウト更新の間引き用）。</summary>
+    private IconLoadState? _iconQueueState;
+    private int _iconQueueCount = -1;
+    private object? _iconQueueFirst;
+    private object? _iconQueueLast;
 
     /// <summary>サムネイルを後から埋めるときの進行状況（一覧 1 回分）。</summary>
     private sealed class IconLoadState
@@ -43,6 +48,8 @@ public partial class FenceWindow
         public required CancellationTokenSource Cts { get; init; }
         public bool Busy { get; set; }
         public bool ReportedError { get; set; }
+        /// <summary>まだ読み込んでいない件数。0 ならレイアウトが変わっても可視範囲を調べ直さない。</summary>
+        public int Unfetched { get; set; }
     }
 
     private void CloseLocalListing()
@@ -59,6 +66,11 @@ public partial class FenceWindow
         _currentListing = null;
         var icons = _iconLoad;
         _iconLoad = null;
+        // 前の一覧の項目を参照し続けないよう、間引き用の記録も消す。
+        _iconQueueState = null;
+        _iconQueueCount = -1;
+        _iconQueueFirst = null;
+        _iconQueueLast = null;
         try { cts?.Cancel(); }
         catch (ObjectDisposedException) { }
         // アイコンの読み込みは一覧のタスクと独立して続くので、こちらも止める。
@@ -123,9 +135,8 @@ public partial class FenceWindow
             for (int i = 0; i < paths.Count; i += MetaChunkSize)
             {
                 var chunk = paths.GetRange(i, Math.Min(MetaChunkSize, paths.Count - i));
-                var batch = await ShellListingWorker.InvokeAsync(
-                    () => chunk.Select(p => ShellIcons.CreateItem(p, 0, includeGit, includeGitCommit, index)).ToList(),
-                    ct).ConfigureAwait(true);
+                var batch = await ShellListingWorker.MapAsync(
+                    chunk, p => ShellIcons.CreateItem(p, 0, includeGit, includeGitCommit, index), ct).ConfigureAwait(true);
                 if (IsStale(cts, pageId)) return;
                 loaded.AddRange(batch);
             }
@@ -134,11 +145,23 @@ public partial class FenceWindow
             CommitListing(ordered, pageId);
             if (iconPx <= 0 || IsStale(cts, pageId)) return;
 
+            // 内容が同じで残した項目のアイコンは使い回す。ただし表示サイズが変わったときや、
+            // 設定の適用・再スキャン・変更のあったパスでアイコンが無効化されたときは取り直す。
+            // サイズは項目ごとに「そのアイコンを取得したときの px」で比べる（一覧全体のフラグだと、
+            // 表示サイズを行き来したときに古いサイズの画像が残る）。
+            var current = _items.ToList();
+            var fetched = new bool[current.Count];
+            for (int i = 0; i < current.Count; i++)
+            {
+                fetched[i] = current[i].Icon is not null
+                             && current[i].IconPx == iconPx
+                             && ShellIcons.HasCachedIcon(current[i].Path, iconPx);
+            }
             _iconLoad = new IconLoadState
             {
-                Items = ordered,
-                // 内容が同じで残した項目のアイコンは取り直さない。
-                Fetched = ordered.Select(i => i.Icon is not null).ToArray(),
+                Items = current,
+                Fetched = fetched,
+                Unfetched = fetched.Count(f => !f),
                 IconPx = iconPx,
                 PageId = pageId,
                 TagsIndex = tagsIndex,
@@ -236,7 +259,8 @@ public partial class FenceWindow
     private void QueueVisibleIcons()
     {
         var state = _iconLoad;
-        if (state == null || state.Busy) return;
+        // 表示中のページが変わったら、前のページのアイコンは読まない（IsIconStale と同じ判定）。
+        if (state == null || state.Busy || state.Unfetched == 0 || state.PageId != Config.Id) return;
         var batch = NextIconBatch(state);
         if (batch.Length == 0) return;
         _ = FetchIconsAsync(state, batch);
@@ -253,8 +277,8 @@ public partial class FenceWindow
             ImageSource?[] icons;
             try
             {
-                icons = await ShellListingWorker.InvokeAsync(
-                    () => targets.Select(t => ShellIcons.CreateItem(t.Path, state.IconPx, tagsIndex: state.TagsIndex).Icon).ToArray(),
+                icons = await ShellListingWorker.MapAsync(
+                    targets, t => ShellIcons.CreateItem(t.Path, state.IconPx, tagsIndex: state.TagsIndex).Icon,
                     token).ConfigureAwait(true);
             }
             catch (OperationCanceledException)
@@ -268,9 +292,13 @@ public partial class FenceWindow
             for (int k = 0; k < batch.Length; k++)
             {
                 int index = batch[k];
-                state.Fetched[index] = true;
+                if (!state.Fetched[index])
+                {
+                    state.Fetched[index] = true;
+                    state.Unfetched--;
+                }
                 // アイコンだけを差し替える。作り直すとタグ・Git・作成日時などの列が落ちる。
-                var item = state.Items[index].WithIcon(icons[k]);
+                var item = state.Items[index].WithIcon(icons[k], state.IconPx);
                 state.Items[index] = item;
                 if (index >= _items.Count) continue;
                 // その間に一覧が入れ替わっていたら、この位置には触らない。
@@ -290,12 +318,21 @@ public partial class FenceWindow
         catch (Exception ex)
         {
             // 同じバッチを何度も投げ直さないよう、失敗した範囲も「試した」ことにする。
-            foreach (var index in batch) state.Fetched[index] = true;
+            foreach (var index in batch)
+            {
+                if (state.Fetched[index]) continue;
+                state.Fetched[index] = true;
+                state.Unfetched--;
+            }
             if (!state.ReportedError)
             {
                 state.ReportedError = true;
                 Log.Error("サムネイルを読み込めません", ex);
             }
+            // 失敗した分を「試した」ことにしたので、続きがあれば読む。
+            // ここで再開しないと、可視範囲が変わるまで残りが読み込まれない。
+            if (ReferenceEquals(_iconLoad, state))
+                _ = Dispatcher.BeginInvoke(DispatcherPriority.Background, QueueVisibleIcons);
             return;
         }
         finally
@@ -324,13 +361,38 @@ public partial class FenceWindow
     private List<int> VisibleCollectionIndices()
     {
         var result = new List<int>();
-        if (Descendant<VirtualizingPanel>(ItemsList) is not { } host) return result;
+        var host = FindItemsPanel() as VirtualizingPanel ?? Descendant<VirtualizingPanel>(ItemsList);
+        if (host is null) return result;
+
+        // 絞り込み中だけはビューの並びと一覧の並びが違う。項目から一覧の位置へ直す。
+        if (_searchText.Length > 0)
+        {
+            int filteredCount = VisualTreeHelper.GetChildrenCount(host);
+            for (int i = 0; i < filteredCount; i++)
+            {
+                if (VisualTreeHelper.GetChild(host, i) is not ListBoxItem { DataContext: FenceItem item }) continue;
+                int index = _items.IndexOf(item);
+                if (index >= 0) result.Add(index);
+            }
+            return result;
+        }
+
+        // 絞り込みが無ければビューの位置＝一覧の位置。実体化している範囲そのものを返すので、
+        // 一覧全件の走査（大きなフォルダーでは可視件数 × 総件数の比較）が起きない。
+        if (host is VirtualizingWrapPanel wrap && wrap.FirstRealizedIndex >= 0)
+        {
+            int first = Math.Max(0, wrap.FirstRealizedIndex);
+            int last = Math.Min(_items.Count - 1, wrap.LastRealizedIndex);
+            for (int i = first; i <= last; i++) result.Add(i);
+            return result;
+        }
+
+        var generator = ItemsList.ItemContainerGenerator;
         int count = VisualTreeHelper.GetChildrenCount(host);
         for (int i = 0; i < count; i++)
         {
-            if (VisualTreeHelper.GetChild(host, i) is not ListBoxItem { DataContext: FenceItem item }) continue;
-            int index = _items.IndexOf(item);
-            if (index >= 0) result.Add(index);
+            int index = generator.IndexFromContainer(VisualTreeHelper.GetChild(host, i));
+            if (index >= 0 && index < _items.Count) result.Add(index);
         }
         return result;
     }
@@ -338,7 +400,27 @@ public partial class FenceWindow
     /// <summary>スクロールなどで一覧のレイアウトが変わったら、見えている分のサムネイルを読む。</summary>
     private void OnListingLayoutUpdated(object? sender, EventArgs e)
     {
-        if (_iconLoad is { Busy: false }) QueueVisibleIcons();
+        if (_iconLoad is not { Busy: false } state || state.Unfetched == 0 || state.PageId != Config.Id) return;
+
+        // 実体化している先頭・末尾の項目が変わっていなければ、可視範囲は同じ。
+        // LayoutUpdated はスクロール・リサイズ・アイコンの差し替えなどで毎回上がるので、
+        // ここで間引かないと、大きなフォルダーで毎回 一覧全件の位置引き直しが走る。
+        var host = FindItemsPanel() as VirtualizingPanel ?? Descendant<VirtualizingPanel>(ItemsList);
+        if (host is null) return;
+        int count = VisualTreeHelper.GetChildrenCount(host);
+        object? first = count > 0 ? (VisualTreeHelper.GetChild(host, 0) as FrameworkElement)?.DataContext : null;
+        object? last = count > 0 ? (VisualTreeHelper.GetChild(host, count - 1) as FrameworkElement)?.DataContext : null;
+        if (ReferenceEquals(state, _iconQueueState) && count == _iconQueueCount
+            && ReferenceEquals(first, _iconQueueFirst) && ReferenceEquals(last, _iconQueueLast))
+        {
+            return;
+        }
+
+        _iconQueueState = state;
+        _iconQueueCount = count;
+        _iconQueueFirst = first;
+        _iconQueueLast = last;
+        QueueVisibleIcons();
     }
 
     private VirtualizingWrapPanel? FindItemsPanel()

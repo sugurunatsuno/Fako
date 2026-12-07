@@ -8,7 +8,8 @@
         ShowInTaskbar="True" ShowActivated="False" ResizeMode="CanResize"
         MinWidth="120" MinHeight="28"
         AllowDrop="True" UseLayoutRounding="True"
-        DragEnter="OnDragEnter" DragOver="OnDragOver" Drop="OnDrop"
+        TextOptions.TextFormattingMode="Display"
+        DragEnter="OnDragEnter" DragOver="OnDragOver" DragLeave="OnDragLeave" Drop="OnDrop"
         PreviewMouseRightButtonUp="OnPreviewRightButtonUp"
         PreviewMouseWheel="OnPreviewMouseWheel">
     <!-- ShowInTaskbar=False にすると WPF が隠しウィンドウを所有者にしてしまうので True のまま。
@@ -121,6 +122,11 @@
             <Setter Property="TextTrimming" Value="CharacterEllipsis" />
             <Setter Property="VerticalAlignment" Value="Center" />
             <Setter Property="Effect" Value="{Binding ItemTextEffect, RelativeSource={RelativeSource AncestorType=Window}}" />
+            <!-- 影付きの文字はソフトウェア描画（AllowsTransparency）で毎フレーム作り直すと重い。
+                 内容・スケールが変わるまでキャッシュする。 -->
+            <Setter Property="RenderOptions.CachingHint" Value="Cache" />
+            <Setter Property="RenderOptions.CacheInvalidationThresholdMinimum" Value="0.85" />
+            <Setter Property="RenderOptions.CacheInvalidationThresholdMaximum" Value="1.15" />
         </Style>
         <Style x:Key="SubText" TargetType="TextBlock" BasedOn="{StaticResource NameText}">
             <Setter Property="Foreground" Value="{Binding ItemSubForeground, RelativeSource={RelativeSource AncestorType=Window}}" />
@@ -250,6 +256,7 @@
                         <TextBlock x:Name="TitleText" Margin="12,0" HorizontalAlignment="Center" VerticalAlignment="Center"
                                    Foreground="White" FontSize="13" FontWeight="SemiBold"
                                    TextTrimming="CharacterEllipsis"
+                                   RenderOptions.CachingHint="Cache"
                                    Effect="{Binding ItemTextEffect, RelativeSource={RelativeSource AncestorType=Window}}" />
                         <!-- タブ（ページが 2 枚以上のときだけ、タイトルの代わりに並べる） -->
                         <UniformGrid x:Name="TabStrip" Rows="1" Visibility="Collapsed" Margin="4,3,4,0" />
@@ -336,6 +343,7 @@
                     <TextBlock x:Name="EmptyHint" IsHitTestVisible="False" Margin="16"
                                HorizontalAlignment="Center" VerticalAlignment="Center" TextAlignment="Center"
                                TextWrapping="Wrap" Foreground="#B3FFFFFF" FontSize="12"
+                               RenderOptions.CachingHint="Cache"
                                Effect="{StaticResource TextShadow}" />
                 </Grid>
             </DockPanel>

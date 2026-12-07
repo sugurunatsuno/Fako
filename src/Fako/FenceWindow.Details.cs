@@ -40,6 +40,8 @@ public partial class FenceWindow
 
     private readonly Dictionary<DetailColumnId, LiveColumnWidth> _liveColWidths = new();
     private bool _resizingDetailColumn;
+    /// <summary>最後にヘッダー／行テンプレートへ反映した列構成。幅だけの変化では作り直さない。</summary>
+    private string? _appliedDetailLayout;
 
     private List<DetailColumnConfig> EffectiveDetailColumns()
     {
@@ -91,8 +93,19 @@ public partial class FenceWindow
             used += w;
         }
 
+        // 幅は LiveColumnWidth がヘッダーと行セルの両方へ直接バインドしているため、
+        // 表示する列の構成と並べ替えが変わっていなければ作り直す必要はない。
+        // ウィンドウのリサイズ中は SizeChanged ごとにここへ来るので、これで毎回の
+        // ヘッダー再生成・全行のテンプレート差し替えを避ける。
+        var signature = string.Join(',', fitted.Select(c => (int)c.Id))
+            + "|" + (int)EffectiveSortKey
+            + "|" + (Config.SortDescending ? 1 : 0);
+        if (signature == _appliedDetailLayout) return;
+
         BuildDetailsHeader(fitted);
         ItemsList.ItemTemplate = BuildDetailsRowTemplate(fitted);
+        // 両方を作り終えてから記録する（途中で失敗したときは次回やり直せるように）。
+        _appliedDetailLayout = signature;
     }
 
     private void BuildDetailsHeader(List<LiveColumnWidth> visibleExtras)

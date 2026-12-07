@@ -62,7 +62,13 @@ internal static class RuleEngine
     public static bool Matches(SortRule rule, string path)
     {
         var name = Path.GetFileName(path.TrimEnd('\\'));
-        bool isFolder = Directory.Exists(path);
+        // 実体の種類が要るのは Extension / Category だけ。名前・正規表現の判定では照会しない。
+        bool isFolder = (rule.Kind is RuleKind.Extension or RuleKind.Category) && Directory.Exists(path);
+        return Matches(rule, name, isFolder);
+    }
+
+    private static bool Matches(SortRule rule, string name, bool isFolder)
+    {
         var ext = isFolder ? "" : Path.GetExtension(name).TrimStart('.');
 
         switch (rule.Kind)
@@ -77,12 +83,7 @@ internal static class RuleEngine
 
             case RuleKind.Category:
                 if (!Enum.TryParse<FileCategory>(rule.Pattern, out var cat)) return false;
-                return cat switch
-                {
-                    FileCategory.Folder => isFolder,
-                    FileCategory.Shortcut => !isFolder && (Cmp.Equals(ext, "lnk") || Cmp.Equals(ext, "url")),
-                    _ => !isFolder && CategoryExtensions.TryGetValue(cat, out var exts) && exts.Contains(ext, Cmp),
-                };
+                return CategoryMatches(cat, ext, isFolder);
 
             case RuleKind.Regex:
                 try { return Regex.IsMatch(name, rule.Pattern, RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds(100)); }
@@ -93,8 +94,87 @@ internal static class RuleEngine
         }
     }
 
+    private static bool CategoryMatches(FileCategory cat, string ext, bool isFolder) => cat switch
+    {
+        FileCategory.Folder => isFolder,
+        FileCategory.Shortcut => !isFolder && (Cmp.Equals(ext, "lnk") || Cmp.Equals(ext, "url")),
+        _ => !isFolder && CategoryExtensions.TryGetValue(cat, out var exts) && exts.Contains(ext, Cmp),
+    };
+
     private static string[] SplitPatterns(string pattern) =>
         pattern.Split(new[] { ',', ';', ' ', '、', '　' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+    /// <summary>
+    /// Apply 用に 1 回だけ前処理したルール。パターンの分割・正規表現のコンパイル・
+    /// カテゴリの解析をパスごとに繰り返さない。
+    /// </summary>
+    private sealed class PreparedRule
+    {
+        public required SortRule Rule { get; init; }
+        public required FenceConfig Fence { get; init; }
+        /// <summary>Extension は <c>*</c> と <c>.</c> を除いた形、NamePattern はそのまま。</summary>
+        public string[] Patterns { get; init; } = [];
+        public Regex? CompiledRegex { get; init; }
+        public FileCategory? Category { get; init; }
+
+        /// <summary>判定に「実体がフォルダーか」の filesystem 照会が必要か。</summary>
+        public bool NeedsFolder => Rule.Kind is RuleKind.Extension or RuleKind.Category;
+
+        public bool Matches(string name, string ext, bool isFolder) => Rule.Kind switch
+        {
+            RuleKind.Extension => !isFolder && Patterns.Contains(ext, Cmp),
+            RuleKind.NamePattern => Patterns.Any(p => FileSystemName.MatchesSimpleExpression(p, name, ignoreCase: true)),
+            RuleKind.Category => Category is { } cat && CategoryMatches(cat, ext, isFolder),
+            RuleKind.Regex => RegexMatches(name),
+            _ => false,
+        };
+
+        private bool RegexMatches(string name)
+        {
+            if (CompiledRegex is null) return false;
+            try { return CompiledRegex.IsMatch(name); }
+            catch (RegexMatchTimeoutException) { return false; }
+        }
+    }
+
+    private static List<PreparedRule> PrepareRules(AppConfig config, IReadOnlyList<FenceConfig> pages)
+    {
+        var prepared = new List<PreparedRule>();
+        foreach (var rule in config.Rules)
+        {
+            if (!rule.Enabled || Validate(rule) is not null) continue;
+
+            var fence = pages.FirstOrDefault(f => f.Id == rule.TargetFenceId && f.Mode == FenceMode.Shortcuts);
+            if (fence is null) continue;
+
+            Regex? regex = null;
+            if (rule.Kind == RuleKind.Regex)
+            {
+                try { regex = new Regex(rule.Pattern, RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds(100)); }
+                catch (ArgumentException) { continue; }
+            }
+
+            FileCategory? category = null;
+            if (rule.Kind == RuleKind.Category && Enum.TryParse<FileCategory>(rule.Pattern, out var cat))
+                category = cat;
+
+            var patterns = rule.Kind is RuleKind.Extension or RuleKind.NamePattern
+                ? SplitPatterns(rule.Pattern)
+                : [];
+            if (rule.Kind == RuleKind.Extension)
+                patterns = patterns.Select(p => p.TrimStart('*').TrimStart('.')).ToArray();
+
+            prepared.Add(new PreparedRule
+            {
+                Rule = rule,
+                Fence = fence,
+                Patterns = patterns,
+                CompiledRegex = regex,
+                Category = category,
+            });
+        }
+        return prepared;
+    }
 
     /// <summary>
     /// どのフェンスにも入っていないデスクトップ項目にルールを当て、該当フェンスへ追加する。
@@ -105,25 +185,30 @@ internal static class RuleEngine
         var moved = new List<(string, string)>();
         if (!config.AutoSortEnabled) return moved;
 
-        var rules = config.Rules
-            .Where(r => r.Enabled && Validate(r) == null)
-            .Select(r => (Rule: r, Fence: config.AllPages().FirstOrDefault(f => f.Id == r.TargetFenceId && f.Mode == FenceMode.Shortcuts)))
-            .Where(x => x.Fence != null)
-            .ToList();
+        var pages = config.AllPages().ToList();
+        var rules = PrepareRules(config, pages);
         if (rules.Count == 0) return moved;
 
-        var fenced = config.AllPages().Where(f => f.Mode == FenceMode.Shortcuts).SelectMany(f => f.Items).ToHashSet(Cmp);
+        var fenced = pages.Where(f => f.Mode == FenceMode.Shortcuts).SelectMany(f => f.Items).ToHashSet(Cmp);
         var excluded = config.RuleExclusions.ToHashSet(Cmp);
+        // 「フォルダーかどうか」が要るルールが 1 つも無ければ stat そのものを省く。
+        bool anyNeedsFolder = rules.Any(r => r.NeedsFolder);
 
         foreach (var path in FolderListing.List(FolderListing.UserDesktop, FolderListing.CommonDesktop))
         {
             if (fenced.Contains(path) || excluded.Contains(path)) continue;
-            foreach (var (rule, fence) in rules)
+
+            var name = Path.GetFileName(path.TrimEnd('\\'));
+            // stat は 1 パスにつき 1 回だけ（ルールの数だけ繰り返さない）。
+            bool isFolder = anyNeedsFolder && Directory.Exists(path);
+            var ext = isFolder ? "" : Path.GetExtension(name).TrimStart('.');
+
+            foreach (var prepared in rules)
             {
-                if (!Matches(rule, path)) continue;
-                fence!.Items.Add(path);
+                if (!prepared.Matches(name, ext, isFolder)) continue;
+                prepared.Fence.Items.Add(path);
                 fenced.Add(path);
-                moved.Add((path, fence.Id));
+                moved.Add((path, prepared.Fence.Id));
                 break; // 最初に当てはまったルールだけ
             }
         }

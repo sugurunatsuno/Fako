@@ -42,6 +42,54 @@ internal static class ShellListingWorker
         return workers;
     }
 
+    /// <summary>
+    /// 件数の多いシェル問い合わせを複数のワーカーへ分けて並列に実行し、元の順序で結果を返す。
+    /// ワーカー 1 本で 1 件ずつ処理すると、件数 × 10〜20ms がそのまま待ち時間になる。
+    /// </summary>
+    public static async Task<TResult[]> MapAsync<TSource, TResult>(
+        IReadOnlyList<TSource> items, Func<TSource, TResult> work, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(items);
+        ArgumentNullException.ThrowIfNull(work);
+        if (cancellationToken.IsCancellationRequested)
+            throw new OperationCanceledException(cancellationToken);
+        if (items.Count == 0) return [];
+
+        int workers = Math.Min(WorkerCount, items.Count);
+        if (workers <= 1)
+            return await InvokeAsync(() => MapChunk(items, 0, items.Count, work), cancellationToken)
+                .ConfigureAwait(false);
+
+        // 件数をワーカー数で割り、連続した範囲ずつ担当させる。結果は範囲の順に連結すれば元の順序になる。
+        int perChunk = (items.Count + workers - 1) / workers;
+        var tasks = new List<Task<TResult[]>>(workers);
+        for (int start = 0; start < items.Count; start += perChunk)
+        {
+            int from = start;
+            int to = Math.Min(items.Count, start + perChunk);
+            tasks.Add(InvokeAsync(() => MapChunk(items, from, to, work), cancellationToken));
+        }
+
+        var chunks = await Task.WhenAll(tasks).ConfigureAwait(false);
+        var result = new TResult[items.Count];
+        int offset = 0;
+        foreach (var chunk in chunks)
+        {
+            chunk.CopyTo(result, offset);
+            offset += chunk.Length;
+        }
+        return result;
+    }
+
+    private static TResult[] MapChunk<TSource, TResult>(
+        IReadOnlyList<TSource> items, int from, int to, Func<TSource, TResult> work)
+    {
+        var result = new TResult[to - from];
+        for (int i = from; i < to; i++)
+            result[i - from] = work(items[i]);
+        return result;
+    }
+
     /// <summary>ワーカー スレッドで <paramref name="work"/> を実行する。</summary>
     public static Task<T> InvokeAsync<T>(Func<T> work, CancellationToken cancellationToken)
     {

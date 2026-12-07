@@ -56,7 +56,33 @@ internal static class ShellContextMenuRegistrar
 
     public static void RefreshPathIfRegistered()
     {
-        if (IsRegistered()) Register();
+        if (!IsRegistered()) return;
+
+        // 起動のたびにレジストリと .lnk を書き直さない。実行ファイルの場所が変わったか、
+        // SendTo のショートカットが消えているときだけ登録し直す（書き込みは AV 等で遅くなり得る）。
+        var exePath = Environment.ProcessPath;
+        if (string.IsNullOrEmpty(exePath)) return;
+        if (MatchesRegisteredPath(exePath) && File.Exists(SendToShortcutPath)) return;
+
+        Register(exePath);
+    }
+
+    private static bool MatchesRegisteredPath(string exePath) =>
+        CommandEquals(ParentKeyPaths[0], $"\"{exePath}\" --add-portal \"%1\"")
+        && CommandEquals(ParentKeyPaths[1], $"\"{exePath}\" --add-portal \"%V\"");
+
+    private static bool CommandEquals(string parentPath, string expected)
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey($@"{parentPath}\{VerbKeyName}\command");
+            return key?.GetValue(null) is string actual
+                   && string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     public static void Unregister()

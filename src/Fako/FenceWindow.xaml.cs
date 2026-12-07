@@ -115,6 +115,10 @@ public partial class FenceWindow : Window
     private bool _marqueeVisible;
     private bool _marqueeAdditive;
     private readonly HashSet<FenceItem> _marqueeBaseSelection = new();
+    /// <summary>デスクトップ範囲選択の間だけ使う項目の画面座標。毎マウス移動で PointToScreen しない。</summary>
+    private List<(FenceItem Item, Rect Bounds)>? _marqueeItemBounds;
+    /// <summary>フェンス内の範囲選択で使う項目のローカル座標（同じく 1 回だけ計算する）。</summary>
+    private List<(FenceItem Item, Rect Bounds)>? _innerMarqueeBounds;
     private const double MarqueeThreshold = 4;
 
     /// <summary>タイプアヘッド: 直近に入力した文字列と、その最後の入力時刻。</summary>
@@ -142,12 +146,14 @@ public partial class FenceWindow : Window
         _view = CollectionViewSource.GetDefaultView(_items);
         _view.Filter = o => o is FenceItem item && MatchesSearch(item);
         ItemsList.ItemsSource = _view;
+        // 一覧が変わったら、範囲選択用に持っている項目の参照・座標は使えなくなる。
+        _items.CollectionChanged += (_, _) => InvalidateMarqueeBounds();
 
         _collapseTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(450) };
         _collapseTimer.Tick += (_, _) =>
         {
             _collapseTimer.Stop();
-            if (IsMouseOver || IsKeyboardFocusWithin || _menuOpen || TitleEdit.IsVisible) return;
+            if (IsMouseOver || IsKeyboardFocusWithin || _menuOpen || TitleEdit.IsVisible || _dragOverActive) return;
             _hoverExpanded = false;
             ApplyRollup();
         };
@@ -194,6 +200,9 @@ public partial class FenceWindow : Window
         };
 
         ItemsList.LayoutUpdated += OnListingLayoutUpdated;
+        // スクロール（ホイール・キー・ScrollIntoView）で項目の座標が変わるので、
+        // 範囲選択用のキャッシュを 1 か所で捨てる。
+        ItemsList.AddHandler(ScrollViewer.ScrollChangedEvent, new ScrollChangedEventHandler(OnListScrollChanged));
         InitializeDesktopBackground();
         ApplyAppearance();
         ApplyView();
@@ -208,6 +217,8 @@ public partial class FenceWindow : Window
 
     private void ApplyView()
     {
+        // 表示方法が変わるとコンテナーの位置も変わる。範囲選択用の座標キャッシュを捨てる。
+        InvalidateMarqueeBounds();
         var (iconSize, tileWidth, template, panel, style, px) = Config.View switch
         {
             FenceView.ExtraLarge => (96.0, 124.0, "IconTemplate", "WrapPanelH", "IconItemStyle", 192),
@@ -233,6 +244,8 @@ public partial class FenceWindow : Window
         ItemsList.ItemsSource = _view;
 
         DetailsHeader.Visibility = Config.View == FenceView.Details ? Visibility.Visible : Visibility.Collapsed;
+        // 行テンプレートを表示モードの既定へ戻したので、詳細列の適用済み記録も無効にする。
+        _appliedDetailLayout = null;
         UpdateDetailColumns();
         UpdateHeaderLabels();
     }
@@ -835,6 +848,7 @@ public partial class FenceWindow : Window
             if (SearchBox.Text.Length > 0) SearchBox.Text = "";
             _searchText = "";
             _view.Refresh();
+            InvalidateMarqueeBounds();
             UpdateSearchPlaceholder();
             UpdateEmptyHint();
             ItemsList.Focus();
@@ -863,6 +877,8 @@ public partial class FenceWindow : Window
         UpdateSearchPlaceholder();
         _searchText = SearchBox.Text.Trim();
         _view.Refresh();
+        // 絞り込みでビューの並びが変わると、範囲選択用の項目参照・座標は使えなくなる。
+        InvalidateMarqueeBounds();
         if (ItemsList.SelectedItem is FenceItem selected && MatchesSearch(selected) && _view.Contains(selected))
         {
             ItemsList.ScrollIntoView(selected);
@@ -1225,6 +1241,8 @@ public partial class FenceWindow : Window
         _marqueeActive = true;
         _marqueeVisible = false;
         _marqueeAdditive = additive;
+        // 前回の座標を使い回さない（開始時点のレイアウトで作り直す）。
+        _innerMarqueeBounds = null;
 
         _marqueeBaseSelection.Clear();
         if (additive)
@@ -1248,6 +1266,7 @@ public partial class FenceWindow : Window
         _marqueeActive = false;
         _marqueeVisible = false;
         _marqueeBaseSelection.Clear();
+        _innerMarqueeBounds = null;
         MarqueeRect.Visibility = Visibility.Collapsed;
         if (ItemsList.IsMouseCaptured) ItemsList.ReleaseMouseCapture();
     }
@@ -1277,22 +1296,9 @@ public partial class FenceWindow : Window
     private void UpdateMarqueeSelection(Rect rect)
     {
         var desired = new HashSet<FenceItem>();
-        // 実際に生成されている範囲だけを見る（大きな一覧でもマウス移動のたびに全件を触らない）。
-        int first = 0, last = ItemsList.Items.Count - 1;
-        if (FindItemsPanel() is { FirstRealizedIndex: >= 0 } panel)
+        // 開始時に 1 回だけ作った座標を使う（マウス移動のたびに項目数ぶん座標変換しない）。
+        foreach (var (item, bounds) in GetInnerMarqueeBounds())
         {
-            first = Math.Max(0, panel.FirstRealizedIndex - 1);
-            last = Math.Min(last, panel.LastRealizedIndex + 1);
-        }
-        for (int i = first; i <= last; i++)
-        {
-            if (ItemsList.ItemContainerGenerator.ContainerFromIndex(i) is not ListBoxItem container
-                || !container.IsVisible
-                || container.DataContext is not FenceItem item)
-                continue;
-
-            var bounds = container.TransformToAncestor(ItemsList)
-                .TransformBounds(new Rect(container.RenderSize));
             if (rect.IntersectsWith(bounds)) desired.Add(item);
         }
         if (_marqueeAdditive) desired.UnionWith(_marqueeBaseSelection);
@@ -1319,7 +1325,53 @@ public partial class FenceWindow : Window
             return 0;
         }
 
+        // 範囲がこのフェンスに掛かっていない（Rect.Empty）。項目ごとの PointToScreen を
+        // 行うまでもなく選択は空になるので、座標変換をせずに外すだけにする。
+        if (physicalScreenRect.IsEmpty)
+        {
+            if (ItemsList.SelectedItems.Count > 0) ItemsList.UnselectAll();
+            return 0;
+        }
+
         var desired = new HashSet<FenceItem>();
+        foreach (var (item, bounds) in GetMarqueeItemBounds())
+        {
+            if (physicalScreenRect.IntersectsWith(bounds))
+                desired.Add(item);
+        }
+
+        foreach (var item in ItemsList.SelectedItems.Cast<FenceItem>().ToList())
+        {
+            if (!desired.Contains(item)) ItemsList.SelectedItems.Remove(item);
+        }
+        foreach (var item in desired)
+        {
+            if (!ItemsList.SelectedItems.Contains(item)) ItemsList.SelectedItems.Add(item);
+        }
+        return desired.Count;
+    }
+
+    private void OnListScrollChanged(object sender, ScrollChangedEventArgs e) => InvalidateMarqueeBounds();
+
+    /// <summary>範囲選択用に持っている座標キャッシュを捨てる（一覧・ビュー・項目が変わったとき）。</summary>
+    private void InvalidateMarqueeBounds()
+    {
+        _marqueeItemBounds = null;
+        _innerMarqueeBounds = null;
+    }
+
+    /// <summary>デスクトップ範囲選択の開始時に、項目の画面座標キャッシュを捨てる。</summary>
+    internal void ResetMarqueeBounds() => _marqueeItemBounds = null;
+
+    /// <summary>
+    /// 実体化している項目の画面座標を返す。範囲選択中はフェンスが動かず一覧もスクロールしないので、
+    /// 1 回作って使い回す（マウス移動のたびに項目数ぶん PointToScreen していた）。
+    /// </summary>
+    private List<(FenceItem Item, Rect Bounds)> GetMarqueeItemBounds()
+    {
+        if (_marqueeItemBounds is { } cached) return cached;
+
+        var boundsList = new List<(FenceItem, Rect)>();
         int first = 0, last = ItemsList.Items.Count - 1;
         if (FindItemsPanel() is { FirstRealizedIndex: >= 0 } panel)
         {
@@ -1339,19 +1391,43 @@ public partial class FenceWindow : Window
             var bounds = new Rect(topLeft.X, topLeft.Y,
                 container.ActualWidth * dpi.DpiScaleX,
                 container.ActualHeight * dpi.DpiScaleY);
-            if (physicalScreenRect.IntersectsWith(bounds))
-                desired.Add(item);
+            boundsList.Add((item, bounds));
         }
 
-        foreach (var item in ItemsList.SelectedItems.Cast<FenceItem>().ToList())
+        _marqueeItemBounds = boundsList;
+        return boundsList;
+    }
+
+    /// <summary>
+    /// フェンス内の範囲選択用に、実体化している項目のローカル座標を返す。
+    /// ドラッグ中はスクロールしないので、1 回作って使い回す。
+    /// </summary>
+    private List<(FenceItem Item, Rect Bounds)> GetInnerMarqueeBounds()
+    {
+        if (_innerMarqueeBounds is { } cached) return cached;
+
+        var boundsList = new List<(FenceItem, Rect)>();
+        int first = 0, last = ItemsList.Items.Count - 1;
+        if (FindItemsPanel() is { FirstRealizedIndex: >= 0 } panel)
         {
-            if (!desired.Contains(item)) ItemsList.SelectedItems.Remove(item);
+            first = Math.Max(0, panel.FirstRealizedIndex - 1);
+            last = Math.Min(last, panel.LastRealizedIndex + 1);
         }
-        foreach (var item in desired)
+
+        for (int i = first; i <= last; i++)
         {
-            if (!ItemsList.SelectedItems.Contains(item)) ItemsList.SelectedItems.Add(item);
+            if (ItemsList.ItemContainerGenerator.ContainerFromIndex(i) is not ListBoxItem container
+                || !container.IsVisible
+                || container.DataContext is not FenceItem item)
+                continue;
+
+            var bounds = container.TransformToAncestor(ItemsList)
+                .TransformBounds(new Rect(container.RenderSize));
+            boundsList.Add((item, bounds));
         }
-        return desired.Count;
+
+        _innerMarqueeBounds = boundsList;
+        return boundsList;
     }
 
     private void OnListMouseDoubleClick(object sender, MouseButtonEventArgs e)
@@ -1645,14 +1721,61 @@ public partial class FenceWindow : Window
     // ドロップ
     // ------------------------------------------------------------------
 
+    /// <summary>
+    /// 1 回の OLE ドラッグ中に変わらない入力。DragOver はマウス移動のたびに来るので、
+    /// ペイロードの取り出し（FileDrop のマーシャリング）とファイル照会を毎回やり直さない。
+    /// </summary>
+    private sealed class DragPayload
+    {
+        public string[] Paths = [];
+        public string? Source;
+        public string[]? RemotePaths;
+        public DragDropKeyStates Keys;
+        public DragDropEffects Allowed;
+        public DragDropEffects Effect;
+        public bool EffectKnown;
+        public bool? HasLocalFiles;
+    }
+
+    private DragPayload? _dragPayload;
+    /// <summary>このフェンスの上で OLE ドラッグが進行中か（折りたたみでドロップ先を縮めない）。</summary>
+    private bool _dragOverActive;
+
+    private DragPayload GetDragPayload(DragEventArgs e)
+    {
+        var payload = _dragPayload;
+        if (payload is not null && payload.Keys == e.KeyStates && payload.Allowed == e.AllowedEffects)
+            return payload;
+
+        payload = new DragPayload { Keys = e.KeyStates, Allowed = e.AllowedEffects };
+        // SSH フェンスからのドラッグは HGLOBAL（UTF-16）で載るので、文字列として取り出す。
+        payload.Source = Remote.RemoteDataObject.ReadText(e.Data, SourceFenceFormat);
+        payload.Paths = DroppedPaths(e);
+        payload.RemotePaths = RemotePathsOf(e);
+        _dragPayload = payload;
+        return payload;
+    }
+
     private void OnDragEnter(object sender, DragEventArgs e)
     {
+        // 新しいドラッグ。前回のペイロードを使い回さない。
+        _dragPayload = null;
+        _dragOverActive = true;
         HoverExpand();
         OnDragOver(sender, e);
     }
 
+    private void OnDragLeave(object sender, DragEventArgs e)
+    {
+        // 子要素間の移動でも上がってくるが、直後の DragOver でまた true に戻る。
+        // キャンセルされたドラッグでは DragOver が来ないため、ここでは無条件に解除する
+        // （解除したままにするには最大でも次のマウス移動までで、折りたたみの 450ms より短い）。
+        _dragOverActive = false;
+    }
+
     private void OnDragOver(object sender, DragEventArgs e)
     {
+        _dragOverActive = true;
         e.Effects = GetDropEffect(e);
         e.Handled = true;
         // ドラッグ中は MouseLeave が来ないので、離れたら閉じる用にタイマーを仕掛け直す
@@ -1695,9 +1818,20 @@ public partial class FenceWindow : Window
     private DragDropEffects GetDropEffect(DragEventArgs e)
     {
         if (IsRemote) return GetRemoteDropEffect(e);
-        var paths = DroppedPaths(e);
-        if (paths.Length == 0) return DragDropEffects.None;
-        var source = e.Data.GetData(SourceFenceFormat) as string;
+
+        var payload = GetDragPayload(e);
+        if (payload.EffectKnown) return payload.Effect;
+
+        var effect = ComputeDropEffect(e, payload);
+        payload.Effect = effect;
+        payload.EffectKnown = true;
+        return effect;
+    }
+
+    private DragDropEffects ComputeDropEffect(DragEventArgs e, DragPayload payload)
+    {
+        if (payload.Paths.Length == 0) return DragDropEffects.None;
+        var source = payload.Source;
 
         switch (Config.Mode)
         {
@@ -1714,7 +1848,7 @@ public partial class FenceWindow : Window
                         : DragDropEffects.None;
                 }
                 // エクスプローラーなどから: デスクトップの代わりとして、デスクトップフォルダーへ移動／コピー
-                return DesktopDropEffect(e, paths);
+                return DesktopDropEffect(e, payload.Paths);
             default:
                 return DragDropEffects.None;
         }
@@ -1723,82 +1857,93 @@ public partial class FenceWindow : Window
     private void OnDrop(object sender, DragEventArgs e)
     {
         e.Handled = true;
-        if (GetDropEffect(e) == DragDropEffects.None) return;
-        if (IsRemote)
+        try
         {
-            OnRemoteDrop(e);
-            return;
-        }
-
-        var paths = DroppedPaths(e);
-        var source = e.Data.GetData(SourceFenceFormat) as string;
-
-        if (Config.Mode == FenceMode.Tag && Config.TagId is int tagId)
-        {
-            var realPaths = paths.Where(p => !FolderListing.IsShellItem(p) && !FolderListing.IsAppItem(p)).ToList();
-            // ディスクへの書き込みは UI スレッドの外で行う（ドロップ直後の操作を止めない）。
-            WriteTag(realPaths, tagId, assign: true);
-            return;
-        }
-
-        if (Config.Mode == FenceMode.Unsorted && source == null)
-        {
-            // 外からのドロップ: デスクトップへ（エクスプローラーと同じ確認ダイアログ付き）。表示は監視で更新される
-            bool copy = DesktopDropEffect(e, paths) == DragDropEffects.Copy;
-            ShellActions.MoveOrCopyInto(paths, FolderListing.UserDesktop, copy);
-            return;
-        }
-
-        if (Config.Mode == FenceMode.Unsorted)
-        {
-            if (App.Current.Config.FindPage(source!) is { } from)
-                App.Current.RecordRemoval(from, paths);
-            App.Current.RemoveFromPage(source!, paths);
-            App.Current.ExcludeFromRules(paths); // 未整理に戻したものは自動振り分けで戻さない
-            App.Current.OnItemsChanged();
-            return;
-        }
-
-        bool sorted = EffectiveSortKey != SortKey.Manual;
-        if (source == Config.Id && sorted)
-        {
-            // 並べ替え表示中に手で動かしたら、今の見た目の順を起点に「手動」へ切り替える
-            Config.Items = _items.Select(i => i.Path)
-                .Concat(Config.Items.Where(p => !_items.Any(i => PathComparer.Equals(i.Path, p))))
-                .ToList();
-            Config.SortKey = SortKey.Manual;
-            UpdateHeaderLabels();
-            sorted = false;
-        }
-
-        var list = Config.Items;
-        int insert = sorted ? -1 : IndexAt(e.GetPosition(ItemsList)); // 並べ替え表示中は位置に意味がないので末尾へ
-        if (insert < 0 || insert > list.Count) insert = list.Count;
-
-        if (source == Config.Id)
-        {
-            // 並べ替え
-            var moving = paths.Where(p => list.Contains(p, PathComparer)).ToList();
-            int before = moving.Count(p => list.FindIndex(x => PathComparer.Equals(x, p)) < insert);
-            var set = moving.ToHashSet(PathComparer);
-            list.RemoveAll(set.Contains);
-            list.InsertRange(Math.Clamp(insert - before, 0, list.Count), moving);
-        }
-        else
-        {
-            if (source != null)
-                App.Current.RecordMove(source, Config, paths);
-            foreach (var p in paths)
+            var effect = GetDropEffect(e);
+            if (effect == DragDropEffects.None) return;
+            if (IsRemote)
             {
-                if (list.Contains(p, PathComparer)) continue;
-                list.Insert(insert++, p);
+                OnRemoteDrop(e);
+                return;
             }
-            if (source != null)
-                App.Current.RemoveFromPage(source, paths);
-        }
 
-        Reload();
-        App.Current.OnItemsChanged();
+            var payload = GetDragPayload(e);
+            var paths = payload.Paths;
+            var source = payload.Source;
+
+            if (Config.Mode == FenceMode.Tag && Config.TagId is int tagId)
+            {
+                var realPaths = paths.Where(p => !FolderListing.IsShellItem(p) && !FolderListing.IsAppItem(p)).ToList();
+                // ディスクへの書き込みは UI スレッドの外で行う（ドロップ直後の操作を止めない）。
+                WriteTag(realPaths, tagId, assign: true);
+                return;
+            }
+
+            if (Config.Mode == FenceMode.Unsorted && source == null)
+            {
+                // 外からのドロップ: デスクトップへ（エクスプローラーと同じ確認ダイアログ付き）。表示は監視で更新される
+                bool copy = effect == DragDropEffects.Copy;
+                ShellActions.MoveOrCopyInto(paths, FolderListing.UserDesktop, copy);
+                return;
+            }
+
+            if (Config.Mode == FenceMode.Unsorted)
+            {
+                if (App.Current.Config.FindPage(source!) is { } from)
+                    App.Current.RecordRemoval(from, paths);
+                App.Current.RemoveFromPage(source!, paths);
+                App.Current.ExcludeFromRules(paths); // 未整理に戻したものは自動振り分けで戻さない
+                App.Current.OnItemsChanged();
+                return;
+            }
+
+            bool sorted = EffectiveSortKey != SortKey.Manual;
+            if (source == Config.Id && sorted)
+            {
+                // 並べ替え表示中に手で動かしたら、今の見た目の順を起点に「手動」へ切り替える
+                Config.Items = _items.Select(i => i.Path)
+                    .Concat(Config.Items.Where(p => !_items.Any(i => PathComparer.Equals(i.Path, p))))
+                    .ToList();
+                Config.SortKey = SortKey.Manual;
+                UpdateHeaderLabels();
+                sorted = false;
+            }
+
+            var list = Config.Items;
+            int insert = sorted ? -1 : IndexAt(e.GetPosition(ItemsList)); // 並べ替え表示中は位置に意味がないので末尾へ
+            if (insert < 0 || insert > list.Count) insert = list.Count;
+
+            if (source == Config.Id)
+            {
+                // 並べ替え
+                var moving = paths.Where(p => list.Contains(p, PathComparer)).ToList();
+                int before = moving.Count(p => list.FindIndex(x => PathComparer.Equals(x, p)) < insert);
+                var set = moving.ToHashSet(PathComparer);
+                list.RemoveAll(set.Contains);
+                list.InsertRange(Math.Clamp(insert - before, 0, list.Count), moving);
+            }
+            else
+            {
+                if (source != null)
+                    App.Current.RecordMove(source, Config, paths);
+                foreach (var p in paths)
+                {
+                    if (list.Contains(p, PathComparer)) continue;
+                    list.Insert(insert++, p);
+                }
+                if (source != null)
+                    App.Current.RemoveFromPage(source, paths);
+            }
+
+            Reload();
+            App.Current.OnItemsChanged();
+        }
+        finally
+        {
+            // 次のドラッグで古い入力を再利用しない。
+            _dragPayload = null;
+            _dragOverActive = false;
+        }
     }
 
     /// <summary>ドロップ位置に対応する挿入インデックス。アイテム外なら -1。</summary>

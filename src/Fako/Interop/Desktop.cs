@@ -102,4 +102,28 @@ internal static class Desktop
                 return false;
         }
     }
+
+    private const int LvmHitTest = 0x1000 + 18;
+    private const uint SmtoAbortIfHung = 0x0002;
+
+    /// <summary>
+    /// その画面座標がデスクトップの空き領域か（アイコンの上ではないか）。
+    /// デスクトップのアイコンをドラッグしたときに、範囲選択が誤って始まるのを防ぐ。
+    /// </summary>
+    /// <param name="hwnd">押した位置で <see cref="WindowFromPoint"/> が返したウィンドウ。</param>
+    public static bool IsDesktopEmptyArea(IntPtr hwnd, POINT screenPoint)
+    {
+        if (!IsDesktopSurface(hwnd, out bool isListView)) return false;
+        if (!isListView) return true;
+
+        var client = screenPoint;
+        if (!ScreenToClient(hwnd, ref client)) return false;
+
+        var hit = new LVHITTESTINFO { pt = client };
+        // Explorer が応答しないときにマウスフックを止めないよう、短いタイムアウトで問い合わせる。
+        // 判定できないときは「空き領域ではない」に倒し、ドラッグを邪魔しない。
+        if (SendMessageTimeout(hwnd, LvmHitTest, IntPtr.Zero, ref hit, SmtoAbortIfHung, 50, out _) == IntPtr.Zero)
+            return false;
+        return hit.iItem < 0;
+    }
 }

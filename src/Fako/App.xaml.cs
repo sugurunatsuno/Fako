@@ -24,6 +24,11 @@ public partial class App : Application
     private TrayIcon? _tray;
     private DesktopDoubleClickHook? _hook;
     private DesktopMarqueeOverlay? _marqueeOverlay;
+
+    /// <summary>範囲選択中はフェンスが動かないので、ウィンドウの画面矩形を 1 回だけ調べる。</summary>
+    private readonly Dictionary<FenceWindow, Rect> _marqueeWindowRects = new();
+    /// <summary>ドラッグ 1 回分の範囲選択が続いているか（開始時にキャッシュを捨てる）。</summary>
+    private bool _marqueeGestureActive;
     private DispatcherTimer? _saveTimer;
     private HwndSource? _hotkeySource;
     private bool _peeking;
@@ -276,6 +281,11 @@ public partial class App : Application
     /// <summary>デスクトップの直上（他アプリより背面）へフェンスの Z オーダーを整える。</summary>
     private void SetFencesRaised(bool raised)
     {
+        // 前面イベントはアプリ間の切り替えでも飛んでくる。状態が変わっていなければ
+        // 全フェンスの Z オーダー解決（GetDesktopRoot / ウィンドウ列挙）をやり直さない。
+        // 新しいフェンスは ShowFence 側で現在の状態を適用する。
+        if (_raised == raised) return;
+
         _raised = raised;
         // 末尾から順に配置することで、複数フェンスがまとめて再配置されても重なり順を維持する
         for (int i = _windows.Count - 1; i >= 0; i--)
@@ -1086,7 +1096,11 @@ public partial class App : Application
             if (cmp.Equals(Config.RuleExclusions[i], oldPath)) Config.RuleExclusions[i] = newPath;
 
         ShellIcons.Invalidate(new[] { oldPath, newPath });
-        foreach (var w in _windows) w.Reload();
+        // SSH フェンスはローカルのリネームで内容が変わらない（再読み込みは SFTP 往復になる）。
+        foreach (var w in _windows)
+        {
+            if (w.Config.Mode != FenceMode.Remote) w.Reload();
+        }
         SaveSoon();
     }
 
@@ -1209,6 +1223,7 @@ public partial class App : Application
                     MarqueeEnabled = Config.DesktopMarqueeSelect,
                 };
                 _hook.DoubleClicked += ToggleAllHidden;
+                _hook.MarqueeStarted += OnDesktopMarqueeStarted;
                 _hook.MarqueeUpdated += OnDesktopMarqueeUpdated;
                 _hook.MarqueeEnded += OnDesktopMarqueeEnded;
                 Log.Info("mouse hook installed");
@@ -1222,18 +1237,28 @@ public partial class App : Application
         {
             _hook.DoubleClickEnabled = Config.DoubleClickToHide;
             _hook.MarqueeEnabled = Config.DesktopMarqueeSelect;
+            if (!Config.DesktopMarqueeSelect)
+            {
+                _marqueeOverlay?.HideOverlay();
+                EndMarqueeGesture();
+            }
         }
         else if (!needHook && _hook != null)
         {
             _hook.Dispose();
             _hook = null;
             _marqueeOverlay?.HideOverlay();
+            EndMarqueeGesture();
         }
     }
 
     private void OnDesktopMarqueeUpdated(NativeMethods.POINT start, NativeMethods.POINT current)
     {
         if (AllHidden) return;
+
+        // MarqueeStarted を取りこぼしても、最初の更新で新しいドラッグとして扱う。
+        if (!_marqueeGestureActive) BeginMarqueeGesture();
+
         int left = Math.Min(start.X, current.X);
         int top = Math.Min(start.Y, current.Y);
         int width = Math.Abs(current.X - start.X);
@@ -1249,7 +1274,13 @@ public partial class App : Application
         foreach (var w in _windows)
         {
             if (!w.IsVisible) continue;
-            if (ScreenRect(w).IntersectsWith(rect))
+            if (!_marqueeWindowRects.TryGetValue(w, out var screenRect))
+            {
+                screenRect = ScreenRect(w);
+                _marqueeWindowRects[w] = screenRect;
+            }
+
+            if (screenRect.IntersectsWith(rect))
             {
                 hitFences.Add(w);
                 totalSelectedItems += w.SelectItemsInScreenRect(rect);
@@ -1265,10 +1296,30 @@ public partial class App : Application
         SetGroupSelection(selectGroup ? hitFences : Array.Empty<FenceWindow>());
     }
 
+    private void OnDesktopMarqueeStarted() => BeginMarqueeGesture();
+
+    /// <summary>範囲選択 1 回分の開始。前回の座標キャッシュを捨てる。</summary>
+    private void BeginMarqueeGesture()
+    {
+        _marqueeGestureActive = true;
+        _marqueeWindowRects.Clear();
+        foreach (var w in _windows) w.ResetMarqueeBounds();
+    }
+
     private void OnDesktopMarqueeEnded(NativeMethods.POINT start, NativeMethods.POINT end)
     {
         OnDesktopMarqueeUpdated(start, end);
         _marqueeOverlay?.HideOverlay();
+        EndMarqueeGesture();
+    }
+
+    /// <summary>範囲選択の 1 回分が終わった。フェンス側の座標キャッシュも捨てる。</summary>
+    private void EndMarqueeGesture()
+    {
+        if (!_marqueeGestureActive) return;
+        _marqueeGestureActive = false;
+        _marqueeWindowRects.Clear();
+        foreach (var w in _windows) w.ResetMarqueeBounds();
     }
 
     private void SetGroupSelection(IEnumerable<FenceWindow> fences)

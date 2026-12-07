@@ -33,15 +33,24 @@ internal sealed class DesktopDoubleClickHook : IDisposable
 
     // デスクトップ上のドラッグ範囲選択（マーキー）
     private bool _dragCandidate;
-    private bool _dragging;
+    private volatile bool _dragging;
+    private int _dragGeneration;
     private POINT _dragOrigin;
+    private IntPtr _dragSurface;
     private uint _lastDragNotifyTime;
     private const int DragThresholdPx = 6;
+    /// <summary>押した場所が空き領域か（0 = 調査中、1 = 空き、2 = アイコン等の上）。</summary>
+    private int _dragEmptyKnown;
+    /// <summary>UI スレッドが詰まっても古い位置の更新が溜まらないよう、最新位置だけを渡す。</summary>
+    private readonly object _notifyGate = new();
+    private POINT _latestDragPoint;
+    private int _notifyPending;
 
     public bool DoubleClickEnabled { get; set; } = true;
     public bool MarqueeEnabled { get; set; } = true;
 
     public event Action? DoubleClicked;
+    public event Action? MarqueeStarted;
     public event Action<POINT, POINT>? MarqueeUpdated;
     public event Action<POINT, POINT>? MarqueeEnded;
 
@@ -95,13 +104,37 @@ internal sealed class DesktopDoubleClickHook : IDisposable
                     {
                         _dragCandidate = true;
                         _dragging = false;
+                        int generation = Interlocked.Increment(ref _dragGeneration);
                         _dragOrigin = info.pt;
+                        _dragSurface = hwnd;
                         _lastDragNotifyTime = info.time;
+
+                        // 「アイコンの上か」の判定は Explorer への問い合わせなので、入力フックの
+                        // スレッドでは待たない。しきい値を超えるまでに背景で調べておく。
+                        Volatile.Write(ref _dragEmptyKnown, 0);
+                        var surface = hwnd;
+                        var origin = info.pt;
+                        ThreadPool.QueueUserWorkItem(_ =>
+                        {
+                            try
+                            {
+                                bool empty = Desktop.IsDesktopEmptyArea(surface, origin);
+                                if (Volatile.Read(ref _dragGeneration) != generation) return;
+                                Volatile.Write(ref _dragEmptyKnown, empty ? 1 : 2);
+                            }
+                            catch (Exception ex)
+                            {
+                                // スレッドプールの未処理例外はプロセスを落とすので、ここで止める。
+                                Log.Error("デスクトップの空き領域判定に失敗", ex);
+                            }
+                        });
                     }
                     else
                     {
                         _dragCandidate = false;
                         _dragging = false;
+                        _dragSurface = IntPtr.Zero;
+                        Volatile.Write(ref _dragEmptyKnown, 0);
                     }
                 }
 
@@ -118,6 +151,8 @@ internal sealed class DesktopDoubleClickHook : IDisposable
                         _hasLast = false;
                         _dragCandidate = false;
                         _dragging = false;
+                        _dragSurface = IntPtr.Zero;
+                        Volatile.Write(ref _dragEmptyKnown, 0);
                         var pt = info.pt;
                         if (Interlocked.Exchange(ref _checking, 1) == 0)
                             ThreadPool.QueueUserWorkItem(_ => Check(pt));
@@ -130,21 +165,54 @@ internal sealed class DesktopDoubleClickHook : IDisposable
                     }
                 }
             }
-            else if (msg == WM_MOUSEMOVE && _dragCandidate)
+            else if (msg == WM_MOUSEMOVE && _dragCandidate && MarqueeEnabled)
             {
                 var info = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
                 if (!_dragging
                     && (Math.Abs(info.pt.X - _dragOrigin.X) >= DragThresholdPx
                         || Math.Abs(info.pt.Y - _dragOrigin.Y) >= DragThresholdPx))
                 {
-                    _dragging = true;
+                    // 押した場所がデスクトップのアイコンの上なら、エクスプローラーのドラッグを
+                    // 邪魔しないよう範囲選択は始めない（アイコンも ListView の一部なので、
+                    // ウィンドウのクラスだけでは空き領域かどうか分からない）。
+                    int known = Volatile.Read(ref _dragEmptyKnown);
+                    bool empty = known switch
+                    {
+                        1 => true,
+                        2 => false,
+                        // 背景の調査が間に合わなかったときだけ、この場で確認する。
+                        _ => Desktop.IsDesktopEmptyArea(_dragSurface, _dragOrigin),
+                    };
+                    if (known == 0)
+                        Volatile.Write(ref _dragEmptyKnown, empty ? 1 : 2);
+
+                    if (empty)
+                    {
+                        _dragging = true;
+                        _ui.BeginInvoke(() => MarqueeStarted?.Invoke());
+                    }
+                    else
+                    {
+                        _dragCandidate = false;
+                    }
                 }
                 if (_dragging && unchecked(info.time - _lastDragNotifyTime) >= 16)
                 {
                     _lastDragNotifyTime = info.time;
-                    var origin = _dragOrigin;
-                    var cur = info.pt;
-                    _ui.BeginInvoke(() => MarqueeUpdated?.Invoke(origin, cur));
+                    lock (_notifyGate) _latestDragPoint = info.pt;
+                    if (Interlocked.Exchange(ref _notifyPending, 1) == 0)
+                    {
+                        var generation = Volatile.Read(ref _dragGeneration);
+                        _ui.BeginInvoke(() =>
+                        {
+                            Interlocked.Exchange(ref _notifyPending, 0);
+                            // マウスが離された後・次のドラッグが始まった後に、古い更新で枠を出し直さない。
+                            if (!_dragging || generation != Volatile.Read(ref _dragGeneration)) return;
+                            POINT current;
+                            lock (_notifyGate) current = _latestDragPoint;
+                            MarqueeUpdated?.Invoke(_dragOrigin, current);
+                        });
+                    }
                 }
             }
             else if (msg == WM_LBUTTONUP && _dragCandidate)
@@ -153,6 +221,9 @@ internal sealed class DesktopDoubleClickHook : IDisposable
                 var origin = _dragOrigin;
                 _dragCandidate = false;
                 _dragging = false;
+                Interlocked.Increment(ref _dragGeneration);
+                _dragSurface = IntPtr.Zero;
+                Volatile.Write(ref _dragEmptyKnown, 0);
                 if (wasDragging)
                 {
                     var info = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
