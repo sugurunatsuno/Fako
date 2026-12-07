@@ -53,14 +53,38 @@ public sealed class ShellListingWorkerTests
     public async Task Skips_work_cancelled_before_it_starts()
     {
         using var cts = new CancellationTokenSource();
+        using var started = new CountdownEvent(ShellListingWorker.WorkerCount);
+        using var release = new ManualResetEventSlim();
         bool ran = false;
-        // 先に 1 件を流してワーカーを塞ぎ、その間に次のジョブをキャンセルする。
-        var blocker = ShellListingWorker.InvokeAsync(() => { Thread.Sleep(100); return 0; }, CancellationToken.None);
-        var queued = ShellListingWorker.InvokeAsync(() => { ran = true; return 1; }, cts.Token);
-        cts.Cancel();
 
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => queued);
-        await blocker;
+        // すべてのワーカーを塞いでから対象ジョブを積む。1 本だけ塞ぐと、別の空きワーカーで
+        // 対象ジョブが走ってしまい、キャンセル前に完了することがある（ラウンドロビン配分）。
+        var blockers = Enumerable.Range(0, ShellListingWorker.WorkerCount)
+            .Select(_ => ShellListingWorker.InvokeAsync(() =>
+            {
+                started.Signal();
+                release.Wait();
+                return 0;
+            }, CancellationToken.None))
+            .ToArray();
+
+        bool allStarted = started.Wait(TimeSpan.FromSeconds(10));
+        try
+        {
+            Assert.True(allStarted, "すべてのワーカーを塞げませんでした");
+
+            var queued = ShellListingWorker.InvokeAsync(() => { ran = true; return 1; }, cts.Token);
+            cts.Cancel();
+            release.Set();
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => queued);
+        }
+        finally
+        {
+            release.Set();
+        }
+
+        await Task.WhenAll(blockers);
         Assert.False(ran);
     }
 
