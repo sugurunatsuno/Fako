@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.IO;
 using Fako.Interop;
 using Fako.Models;
@@ -376,11 +377,15 @@ public sealed class RemoteSession : IDisposable
     private static string Percent(string verb, string name, long done, long total) =>
         total > 0 ? $"{verb}: {name}  {Math.Min(100, done * 100 / total)}%" : $"{verb}: {name}";
 
+    private static readonly SearchValues<char> InvalidNameChars = SearchValues.Create(Path.GetInvalidFileNameChars());
+    private static readonly char[] TrailingNameChars = ['.', ' '];
+
     /// <summary>Windows で使えない文字を置き換える（Linux のファイル名には : や ? も使える）。</summary>
     public static string SafeName(string name)
     {
-        foreach (var ch in Path.GetInvalidFileNameChars()) name = name.Replace(ch, '_');
-        return name.TrimEnd('.', ' ') is { Length: > 0 } n ? n : "_";
+        if (name.AsSpan().ContainsAny(InvalidNameChars))
+            name = string.Create(name.Length, name, static (dest, src) => src.AsSpan().ReplaceAny(dest, InvalidNameChars, '_'));
+        return name.TrimEnd(TrailingNameChars) is { Length: > 0 } n ? n : "_";
     }
 
     public void Dispose()

@@ -179,4 +179,62 @@ public sealed class TagCleanupPlannerTests
         Assert.Equal(1, removed);
         Assert.DoesNotContain(store.Items, i => i.Tags.Contains(1));
     }
+
+    [Fact]
+    public void RemoveTag_WithDuplicateKeys_UsesFirstItemPerLookup()
+    {
+        var store = StoreWithTag();
+        var first = new RustyfilesTaggedItem { Path = GoneA, Tags = new List<int> { 2 } };
+        var second = new RustyfilesTaggedItem { Path = @"c:\docs\GONE-A.TXT", Tags = new List<int> { 1 } };
+        store.Items.Add(first);
+        store.Items.Add(second);
+
+        // GetTagsForPath / SetTag と同じく先頭の item だけを見るので 2 番目は外れない
+        int removed = TagCleanupPlanner.RemoveTag(store, new[] { GoneA }, tagId: 1);
+
+        Assert.Equal(0, removed);
+        Assert.Equal(new[] { 2 }, first.Tags);
+        Assert.Equal(new[] { 1 }, second.Tags);
+    }
+
+    [Fact]
+    public void RemoveTag_AfterRemovingDuplicateKeyItem_FindsTheNextDuplicate()
+    {
+        var store = StoreWithTag();
+        var first = new RustyfilesTaggedItem { Path = GoneA, Tags = new List<int> { 1 } };
+        var second = new RustyfilesTaggedItem { Path = GoneA + "\\", Tags = new List<int> { 1 } };
+        store.Items.Add(first);
+        store.Items.Add(second);
+
+        // 同じパスが 2 回来たとき、2 回目は残っている重複 item に当たる
+        int removed = TagCleanupPlanner.RemoveTag(store, new[] { GoneA, GoneA }, tagId: 1);
+
+        Assert.Equal(2, removed);
+        Assert.Empty(store.Items);
+    }
+
+    [Fact]
+    public void RemoveTag_IgnoresTagIdsWithoutADefinition()
+    {
+        var store = StoreWithTag(GoneA);
+        store.Defs.Clear();
+
+        // GetTagsForPath は Defs に無い id を返さないため、付与だけ残っていても外さない
+        int removed = TagCleanupPlanner.RemoveTag(store, new[] { GoneA }, tagId: 1);
+
+        Assert.Equal(0, removed);
+        Assert.Single(store.Items);
+        Assert.Equal(new[] { 1 }, store.Items.Single().Tags);
+    }
+
+    [Fact]
+    public void RemoveTag_IgnoresEmptyPaths()
+    {
+        var store = StoreWithTag(GoneA);
+
+        int removed = TagCleanupPlanner.RemoveTag(store, new[] { "", null!, GoneA }, tagId: 1);
+
+        Assert.Equal(1, removed);
+        Assert.Empty(store.Items);
+    }
 }

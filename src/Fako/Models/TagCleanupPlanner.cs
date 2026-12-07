@@ -39,11 +39,62 @@ internal static class TagCleanupPlanner
         ArgumentNullException.ThrowIfNull(latest);
         ArgumentNullException.ThrowIfNull(paths);
 
-        int removed = 0;
-        foreach (var path in paths)
+        var targetPaths = paths as IReadOnlyList<string> ?? paths.ToArray();
+
+        // 1 件だけなら索引を作るより従来の 1 回走査のほうが速い（先頭付近の item が大半）。
+        if (targetPaths.Count <= 1)
         {
-            if (!HasTag(latest, path, tagId)) continue;
-            if (latest.SetTag(path, tagId, assign: false)) removed++;
+            int single = 0;
+            foreach (var path in targetPaths)
+            {
+                if (!HasTag(latest, path, tagId)) continue;
+                if (latest.SetTag(path, tagId, assign: false)) single++;
+            }
+            return single;
+        }
+
+        // 1 回の整理で同じストアを何度も走査しない。Key の正規化と「最初の 1 件優先」の
+        // 対応付けはバッチ開始時に 1 件 1 回だけ行い、各パスは辞書引きで引く。
+        // 同じ Key の item は追加順に並べておき、消えた分だけ位置を進める（FindItem と同じ規則）。
+        var byKey = new Dictionary<string, List<RustyfilesTaggedItem>>(StringComparer.Ordinal);
+        foreach (var item in latest.Items)
+        {
+            if (item is null) continue;
+            var key = TagPath.Key(item.Path);
+            if (key.Length == 0) continue;
+            if (!byKey.TryGetValue(key, out var list)) byKey[key] = list = new List<RustyfilesTaggedItem>();
+            list.Add(item);
+        }
+        var positions = new Dictionary<string, int>(StringComparer.Ordinal);
+
+        // GetTagsForPath は呼ぶたびに Defs を GroupBy していた。ここでは 1 回だけ作る。
+        // 遅延生成にして、タグ付き項目が見つからないときに Defs へ触れないという
+        // 従来の挙動（壊れた Defs で例外にならない）も保つ。
+        HashSet<int>? defIds = null;
+
+        int removed = 0;
+        foreach (var path in targetPaths)
+        {
+            var key = TagPath.Key(path);
+            if (key.Length == 0) continue;
+            if (!byKey.TryGetValue(key, out var list)) continue;
+            int position = positions.GetValueOrDefault(key);
+            if (position >= list.Count) continue;
+            var item = list[position];
+            if (item.Tags is not { Count: > 0 }) continue;
+
+            defIds ??= latest.Defs.Select(d => d.Id).ToHashSet();
+            if (!defIds.Contains(tagId) || !item.Tags.Contains(tagId)) continue;
+
+            if (!item.Tags.Remove(tagId)) continue;
+            removed++;
+            if (item.Tags.Count != 0) continue;
+
+            // タグが空になった item は SetTag と同じくストアから外す。
+            // 同じ Key の重複 item が残っていれば、次に引くときはそちらを見る
+            // （FindItem は常に Items の先頭一致を返すため）。
+            latest.Items.Remove(item);
+            positions[key] = position + 1;
         }
         return removed;
     }
